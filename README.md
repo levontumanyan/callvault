@@ -121,14 +121,16 @@ Because `callvault` reads Apple Notes' protected container, invokes macOS Speech
 Grant permissions under **System Settings > Privacy & Security** to the **terminal app** running `callvault` interactively (e.g., Terminal, iTerm2, Ghostty, cmux, or your IDE) — and, if using the `launchd` nightly job, **directly to the `callvault` binary itself** (e.g., `/usr/local/bin/callvault`), because background LaunchAgents do not inherit terminal permissions:
 
 1. **Full Disk Access** (required for reading `NoteStore.sqlite` and audio attachments)
-   - Without it, `callvault` fails with `Error opening Notes database: unable to open database file` or returns `0` recordings.
-   - Enable your terminal app (and `/usr/local/bin/callvault` for `launchd`) under **System Settings > Privacy & Security > Full Disk Access**, then **fully quit and restart** the terminal.
-2. **Speech Recognition** (required for `transcribe`, `read -t`, `search -t`, `sync`)
+   - Without it, `callvault` fails with `Error opening Notes database: authorization denied` (or `unable to open database file`) or returns `0` recordings.
+   - Enable your terminal app (and `~/.local/bin/callvault` for `launchd` — press `Cmd+Shift+G` in the file picker to navigate to hidden `~/.local/bin`) under **System Settings > Privacy & Security > Full Disk Access**, then **fully quit and restart** the terminal.
+2. **Files and Folders (Google Drive)** (required for `sync` when backing up to Google Drive)
+   - First `sync` triggers a one-time macOS prompt: *"“callvault” wants to access files managed by “Google Drive”"* — click **Allow**.
+3. **Speech Recognition** (required for `transcribe`, `read -t`, `search -t`, `sync`)
    - First transcription triggers a macOS permission prompt. If denied or running headlessly, enable your terminal / binary under **System Settings > Privacy & Security > Speech Recognition**.
    - Ensure on-device dictation/speech models are downloaded for your language in **System Settings > Keyboard > Dictation**.
-3. **Automation -> Notes** (required only for `callvault open <id>`)
+4. **Automation -> Notes** (required only for `callvault open <id>`)
    - First run of `open` prompts to allow your terminal to control **Notes**. Manage under **System Settings > Privacy & Security > Automation**.
-4. **iCloud Sync**: Make sure Apple Notes is signed into iCloud and has finished downloading call recordings on your Mac (open the Notes app once if recent calls are missing).
+5. **iCloud Sync**: Make sure Apple Notes is signed into iCloud and has finished downloading call recordings on your Mac (open the Notes app once if recent calls are missing).
 
 # Data & Storage
 
