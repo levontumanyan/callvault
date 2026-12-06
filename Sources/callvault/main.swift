@@ -17,6 +17,7 @@ struct TranscriptSegment {
 }
 
 struct CallRecord {
+	let id: Int64
 	let noteId: Int64
 	let noteUUID: String
 	let title: String
@@ -40,7 +41,10 @@ enum DateFilter {
 // MARK: - Paths & Helpers
 
 let appName = "callvault"
-let notesBaseDir = ("~/Library/Group Containers/group.com.apple.notes" as NSString).expandingTildeInPath
+let notesBaseDir: String = {
+	let raw = ProcessInfo.processInfo.environment["CALLVAULT_NOTES_DIR"] ?? "~/Library/Group Containers/group.com.apple.notes"
+	return (raw as NSString).expandingTildeInPath
+}()
 let notesDBPath = (notesBaseDir as NSString).appendingPathComponent("NoteStore.sqlite")
 
 let cacheDir: String = {
@@ -211,25 +215,69 @@ func sanitizeFtsQuery(_ raw: String) -> String {
 	return tokens.map { "\"\($0)\"" }.joined(separator: " ")
 }
 
-func getCachedTranscript(noteId: Int64) -> String? {
+func migrateLegacyTranscriptId(db: OpaquePointer?, oldId: Int64, newId: Int64) {
+	guard oldId != newId else { return }
+	sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil)
+	let updates = [
+		"UPDATE transcripts SET note_id = ? WHERE note_id = ?;",
+		"UPDATE transcript_segments SET note_id = ? WHERE note_id = ?;",
+		"UPDATE transcripts_fts SET note_id = ? WHERE note_id = ?;",
+		"UPDATE transcript_segments_fts SET note_id = ? WHERE note_id = ?;"
+	]
+	var ok = true
+	for sql in updates {
+		var stmt: OpaquePointer?
+		if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+			sqlite3_bind_int64(stmt, 1, newId)
+			sqlite3_bind_int64(stmt, 2, oldId)
+			if sqlite3_step(stmt) != SQLITE_DONE {
+				ok = false
+			}
+			sqlite3_finalize(stmt)
+		} else {
+			ok = false
+		}
+	}
+	sqlite3_exec(db, ok ? "COMMIT;" : "ROLLBACK;", nil, nil, nil)
+}
+
+func getCachedTranscript(recordId: Int64, mediaUUID: String?) -> String? {
 	guard let db = getTranscriptDB() else { return nil }
 	defer { sqlite3_close(db) }
 
 	let query = "SELECT transcript FROM transcripts WHERE note_id = ? LIMIT 1;"
 	var stmt: OpaquePointer?
-	guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else { return nil }
-	defer { sqlite3_finalize(stmt) }
+	if sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK {
+		defer { sqlite3_finalize(stmt) }
+		sqlite3_bind_int64(stmt, 1, recordId)
+		if sqlite3_step(stmt) == SQLITE_ROW {
+			if let text = sqlite3_column_text(stmt, 0) {
+				return String(cString: text)
+			}
+		}
+	}
 
-	sqlite3_bind_int64(stmt, 1, noteId)
-	if sqlite3_step(stmt) == SQLITE_ROW {
-		if let text = sqlite3_column_text(stmt, 0) {
-			return String(cString: text)
+	// Migrate legacy note-keyed transcript rows matched by media_uuid
+	if let uuid = mediaUUID, !uuid.isEmpty {
+		let legacyQuery = "SELECT note_id, transcript FROM transcripts WHERE media_uuid = ? LIMIT 1;"
+		var legacyStmt: OpaquePointer?
+		if sqlite3_prepare_v2(db, legacyQuery, -1, &legacyStmt, nil) == SQLITE_OK {
+			defer { sqlite3_finalize(legacyStmt) }
+			sqlite3_bind_text(legacyStmt, 1, (uuid as NSString).utf8String, -1, nil)
+			if sqlite3_step(legacyStmt) == SQLITE_ROW {
+				let oldId = sqlite3_column_int64(legacyStmt, 0)
+				let text = sqlite3_column_text(legacyStmt, 1).map { String(cString: $0) }
+				sqlite3_finalize(legacyStmt)
+				legacyStmt = nil
+				migrateLegacyTranscriptId(db: db, oldId: oldId, newId: recordId)
+				return text
+			}
 		}
 	}
 	return nil
 }
 
-func getCachedSegments(noteId: Int64) -> [TranscriptSegment] {
+func getCachedSegments(recordId: Int64) -> [TranscriptSegment] {
 	guard let db = getTranscriptDB() else { return [] }
 	defer { sqlite3_close(db) }
 
@@ -238,7 +286,7 @@ func getCachedSegments(noteId: Int64) -> [TranscriptSegment] {
 	guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else { return [] }
 	defer { sqlite3_finalize(stmt) }
 
-	sqlite3_bind_int64(stmt, 1, noteId)
+	sqlite3_bind_int64(stmt, 1, recordId)
 	var segs: [TranscriptSegment] = []
 	while sqlite3_step(stmt) == SQLITE_ROW {
 		let start = sqlite3_column_double(stmt, 0)
@@ -250,7 +298,7 @@ func getCachedSegments(noteId: Int64) -> [TranscriptSegment] {
 	return segs
 }
 
-func saveCachedTranscript(noteId: Int64, noteUUID: String, mediaUUID: String, title: String, dateStr: String, duration: Double, transcript: String, segments: [TranscriptSegment] = []) {
+func saveCachedTranscript(recordId: Int64, noteUUID: String, mediaUUID: String, title: String, dateStr: String, duration: Double, transcript: String, segments: [TranscriptSegment] = []) {
 	guard let db = getTranscriptDB() else { return }
 	defer { sqlite3_close(db) }
 
@@ -262,7 +310,7 @@ func saveCachedTranscript(noteId: Int64, noteUUID: String, mediaUUID: String, ti
 	guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
 	defer { sqlite3_finalize(stmt) }
 
-	sqlite3_bind_int64(stmt, 1, noteId)
+	sqlite3_bind_int64(stmt, 1, recordId)
 	sqlite3_bind_text(stmt, 2, (noteUUID as NSString).utf8String, -1, nil)
 	sqlite3_bind_text(stmt, 3, (mediaUUID as NSString).utf8String, -1, nil)
 	sqlite3_bind_text(stmt, 4, (title as NSString).utf8String, -1, nil)
@@ -274,14 +322,14 @@ func saveCachedTranscript(noteId: Int64, noteUUID: String, mediaUUID: String, ti
 	// Update FTS5
 	var delStmt: OpaquePointer?
 	if sqlite3_prepare_v2(db, "DELETE FROM transcripts_fts WHERE note_id = ?;", -1, &delStmt, nil) == SQLITE_OK {
-		sqlite3_bind_int64(delStmt, 1, noteId)
+		sqlite3_bind_int64(delStmt, 1, recordId)
 		sqlite3_step(delStmt)
 		sqlite3_finalize(delStmt)
 	}
 
 	var ftsStmt: OpaquePointer?
 	if sqlite3_prepare_v2(db, "INSERT INTO transcripts_fts (note_id, title, transcript) VALUES (?, ?, ?);", -1, &ftsStmt, nil) == SQLITE_OK {
-		sqlite3_bind_int64(ftsStmt, 1, noteId)
+		sqlite3_bind_int64(ftsStmt, 1, recordId)
 		sqlite3_bind_text(ftsStmt, 2, (title as NSString).utf8String, -1, nil)
 		sqlite3_bind_text(ftsStmt, 3, (transcript as NSString).utf8String, -1, nil)
 		sqlite3_step(ftsStmt)
@@ -292,7 +340,7 @@ func saveCachedTranscript(noteId: Int64, noteUUID: String, mediaUUID: String, ti
 	if !segments.isEmpty {
 		var delSegStmt: OpaquePointer?
 		if sqlite3_prepare_v2(db, "DELETE FROM transcript_segments WHERE note_id = ?;", -1, &delSegStmt, nil) == SQLITE_OK {
-			sqlite3_bind_int64(delSegStmt, 1, noteId)
+			sqlite3_bind_int64(delSegStmt, 1, recordId)
 			sqlite3_step(delSegStmt)
 			sqlite3_finalize(delSegStmt)
 		}
@@ -301,7 +349,7 @@ func saveCachedTranscript(noteId: Int64, noteUUID: String, mediaUUID: String, ti
 		var insSegStmt: OpaquePointer?
 		if sqlite3_prepare_v2(db, insSegSQL, -1, &insSegStmt, nil) == SQLITE_OK {
 			for s in segments {
-				sqlite3_bind_int64(insSegStmt, 1, noteId)
+				sqlite3_bind_int64(insSegStmt, 1, recordId)
 				sqlite3_bind_double(insSegStmt, 2, s.startTime)
 				sqlite3_bind_double(insSegStmt, 3, s.endTime)
 				sqlite3_bind_text(insSegStmt, 4, (s.speaker as NSString).utf8String, -1, nil)
@@ -315,7 +363,7 @@ func saveCachedTranscript(noteId: Int64, noteUUID: String, mediaUUID: String, ti
 		// Update Segments FTS
 		var delSegFtsStmt: OpaquePointer?
 		if sqlite3_prepare_v2(db, "DELETE FROM transcript_segments_fts WHERE note_id = ?;", -1, &delSegFtsStmt, nil) == SQLITE_OK {
-			sqlite3_bind_int64(delSegFtsStmt, 1, noteId)
+			sqlite3_bind_int64(delSegFtsStmt, 1, recordId)
 			sqlite3_step(delSegFtsStmt)
 			sqlite3_finalize(delSegFtsStmt)
 		}
@@ -324,7 +372,7 @@ func saveCachedTranscript(noteId: Int64, noteUUID: String, mediaUUID: String, ti
 		var insSegFtsStmt: OpaquePointer?
 		if sqlite3_prepare_v2(db, insSegFtsSQL, -1, &insSegFtsStmt, nil) == SQLITE_OK {
 			for s in segments {
-				sqlite3_bind_int64(insSegFtsStmt, 1, noteId)
+				sqlite3_bind_int64(insSegFtsStmt, 1, recordId)
 				sqlite3_bind_double(insSegFtsStmt, 2, s.startTime)
 				sqlite3_bind_double(insSegFtsStmt, 3, s.endTime)
 				sqlite3_bind_text(insSegFtsStmt, 4, (s.speaker as NSString).utf8String, -1, nil)
@@ -458,18 +506,49 @@ func fetchCallRecords() -> [CallRecord] {
 	defer { sqlite3_close(db) }
 
 	let query = """
-	SELECT 
+	SELECT
+		COALESCE(a.Z_PK, n.Z_PK),
 		n.Z_PK,
 		COALESCE(n.ZIDENTIFIER, ''),
 		COALESCE(n.ZTITLE1, 'Call Recording'),
-		COALESCE(n.ZCREATIONDATE3, n.ZCREATIONDATE, 0.0),
+		COALESCE(a.ZCREATIONDATE, n.ZCREATIONDATE3, n.ZCREATIONDATE, 0.0),
 		COALESCE(n.ZMODIFICATIONDATE1, 0.0),
-		(SELECT m.ZIDENTIFIER FROM ZICCLOUDSYNCINGOBJECT a JOIN ZICCLOUDSYNCINGOBJECT m ON m.Z_PK = a.ZMEDIA WHERE a.ZNOTE = n.Z_PK AND (m.ZFILENAME LIKE '%.m4a' OR m.ZFILENAME LIKE '%Recording%') LIMIT 1),
-		(SELECT m.ZIDENTIFIER FROM ZICCLOUDSYNCINGOBJECT a JOIN ZICCLOUDSYNCINGOBJECT m ON m.Z_PK = a.ZMEDIA WHERE a.ZNOTE = n.Z_PK AND m.ZFILENAME LIKE '%.MOV' LIMIT 1)
+		m.ZIDENTIFIER,
+		(
+			SELECT mm.ZIDENTIFIER
+			FROM ZICCLOUDSYNCINGOBJECT am
+			JOIN ZICCLOUDSYNCINGOBJECT mm ON mm.Z_PK = am.ZMEDIA
+			WHERE am.ZNOTE = n.Z_PK
+			  AND (am.ZMARKEDFORDELETION IS NULL OR am.ZMARKEDFORDELETION = 0)
+			  AND mm.ZFILENAME LIKE '%.MOV'
+			  AND (
+				  am.ZPARENTATTACHMENT = a.Z_PK
+				  OR (
+					  am.ZPARENTATTACHMENT IS NULL
+					  AND (
+						  SELECT COUNT(*)
+						  FROM ZICCLOUDSYNCINGOBJECT a2
+						  JOIN ZICCLOUDSYNCINGOBJECT m2 ON m2.Z_PK = a2.ZMEDIA
+						  WHERE a2.ZNOTE = n.Z_PK
+						    AND (a2.ZMARKEDFORDELETION IS NULL OR a2.ZMARKEDFORDELETION = 0)
+						    AND (m2.ZFILENAME LIKE '%.m4a' OR m2.ZFILENAME LIKE '%Recording%')
+					  ) = 1
+				  )
+			  )
+			LIMIT 1
+		)
 	FROM ZICCLOUDSYNCINGOBJECT n
+	LEFT JOIN ZICCLOUDSYNCINGOBJECT a
+		ON a.ZNOTE = n.Z_PK
+	   AND (a.ZMARKEDFORDELETION IS NULL OR a.ZMARKEDFORDELETION = 0)
+	   AND a.ZMEDIA IN (
+		   SELECT Z_PK FROM ZICCLOUDSYNCINGOBJECT
+		   WHERE ZFILENAME LIKE '%.m4a' OR ZFILENAME LIKE '%Recording%'
+	   )
+	LEFT JOIN ZICCLOUDSYNCINGOBJECT m ON m.Z_PK = a.ZMEDIA
 	WHERE (n.ZHOSTAPPLICATIONIDENTIFIER = 'com.apple.mobilephone' OR n.ZTITLE1 LIKE 'Call Recording%')
 	  AND (n.ZMARKEDFORDELETION IS NULL OR n.ZMARKEDFORDELETION = 0)
-	ORDER BY n.ZCREATIONDATE3 DESC;
+	ORDER BY COALESCE(a.ZCREATIONDATE, n.ZCREATIONDATE3, n.ZCREATIONDATE, 0.0) DESC;
 	"""
 
 	var stmt: OpaquePointer?
@@ -484,31 +563,33 @@ func fetchCallRecords() -> [CallRecord] {
 	var seenIds = Set<Int64>()
 
 	while sqlite3_step(stmt) == SQLITE_ROW {
-		let pk = sqlite3_column_int64(stmt, 0)
-		if seenIds.contains(pk) { continue }
-		seenIds.insert(pk)
+		let recordId = sqlite3_column_int64(stmt, 0)
+		let notePk = sqlite3_column_int64(stmt, 1)
+		if seenIds.contains(recordId) { continue }
+		seenIds.insert(recordId)
 
-		let uuid = columnText(stmt, 1)
-		var title = columnText(stmt, 2)
+		let uuid = columnText(stmt, 2)
+		var title = columnText(stmt, 3)
 		if title.isEmpty {
 			title = "Call Recording"
 		}
-		let rawCreated = sqlite3_column_double(stmt, 3)
-		let rawModified = sqlite3_column_double(stmt, 4)
+		let rawCreated = sqlite3_column_double(stmt, 4)
+		let rawModified = sqlite3_column_double(stmt, 5)
 
 		let createdDate = Date(timeIntervalSinceReferenceDate: rawCreated)
 		let modifiedDate = Date(timeIntervalSinceReferenceDate: rawModified)
 
-		let mediaUUID = columnTextOpt(stmt, 5)
-		let movUUID = columnTextOpt(stmt, 6)
+		let mediaUUID = columnTextOpt(stmt, 6)
+		let movUUID = columnTextOpt(stmt, 7)
 
 		let audioPath = resolveMediaFile(mediaUUID: mediaUUID, extensionName: ".m4a")
 		let movPath = resolveMediaFile(mediaUUID: movUUID, extensionName: ".MOV")
 		let duration = audioPath != nil ? getAudioDuration(filePath: audioPath!) : nil
-		let transcript = getCachedTranscript(noteId: pk)
+		let transcript = getCachedTranscript(recordId: recordId, mediaUUID: mediaUUID)
 
 		records.append(CallRecord(
-			noteId: pk,
+			id: recordId,
+			noteId: notePk,
 			noteUUID: uuid,
 			title: title,
 			createdAt: createdDate,
@@ -523,6 +604,32 @@ func fetchCallRecords() -> [CallRecord] {
 	}
 
 	return records
+}
+
+func findCallRecord(target: String, in records: [CallRecord]) -> CallRecord? {
+	if let exact = records.first(where: { String($0.id) == target }) {
+		return exact
+	}
+	let byNoteId = records.filter { String($0.noteId) == target }
+	if byNoteId.count == 1 {
+		return byNoteId[0]
+	} else if byNoteId.count > 1 {
+		let ids = byNoteId.map { String($0.id) }.joined(separator: ", ")
+		fputs("Error: Note '\(target)' contains multiple call recordings (\(ids)). Specify one of those recording IDs.\n", stderr)
+		exit(1)
+	}
+	if let byMedia = records.first(where: { $0.mediaUUID == target }) {
+		return byMedia
+	}
+	let byNoteUUID = records.filter { $0.noteUUID == target }
+	if byNoteUUID.count == 1 {
+		return byNoteUUID[0]
+	} else if byNoteUUID.count > 1 {
+		let ids = byNoteUUID.map { String($0.id) }.joined(separator: ", ")
+		fputs("Error: Note UUID '\(target)' contains multiple call recordings (\(ids)). Specify one of those recording IDs.\n", stderr)
+		exit(1)
+	}
+	return records.first(where: { $0.title.lowercased().contains(target.lowercased()) })
 }
 
 // MARK: - Speech Recognition & Segment Generation
@@ -695,8 +802,10 @@ func listCalls(limit: Int?, includeAll: Bool, dateFilter: DateFilter, jsonOutput
 		var arr: [[String: Any]] = []
 		for r in slice {
 			var d: [String: Any] = [
-				"id": r.noteId,
+				"id": r.id,
+				"note_id": r.noteId,
 				"uuid": r.noteUUID,
+				"media_uuid": r.mediaUUID ?? "",
 				"title": r.title,
 				"created": formatDate(r.createdAt),
 				"duration_seconds": r.durationSeconds ?? 0,
@@ -707,6 +816,7 @@ func listCalls(limit: Int?, includeAll: Bool, dateFilter: DateFilter, jsonOutput
 			]
 			if let t = r.transcript { d["transcript"] = t }
 			if let p = r.localAudioPath { d["audio_path"] = p }
+			if let m = r.localMovPath { d["mov_path"] = m }
 			arr.append(d)
 		}
 		if let data = try? JSONSerialization.data(withJSONObject: arr, options: [.prettyPrinted]),
@@ -734,24 +844,24 @@ func listCalls(limit: Int?, includeAll: Bool, dateFilter: DateFilter, jsonOutput
 		let trimmedPreview = preview.count > 35 ? String(preview.prefix(32)) + "..." : preview
 		let trimmedTitle = r.title.count > 30 ? String(r.title.prefix(27)) + "..." : r.title
 
-		print("\(pad(String(r.noteId), 5)) | \(pad(formatDate(r.createdAt), 16)) | \(pad(formatDuration(r.durationSeconds), 7)) | \(pad(formatFileSize(filePath: r.localAudioPath), 8)) | \(pad(trimmedTitle, 32)) | \(trimmedPreview)")
+		print("\(pad(String(r.id), 5)) | \(pad(formatDate(r.createdAt), 16)) | \(pad(formatDuration(r.durationSeconds), 7)) | \(pad(formatFileSize(filePath: r.localAudioPath), 8)) | \(pad(trimmedTitle, 32)) | \(trimmedPreview)")
 	}
 }
 
 func readCall(target: String, autoTranscribe: Bool, jsonOutput: Bool) {
 	let records = fetchCallRecords()
-	guard var r = records.first(where: { String($0.noteId) == target || $0.noteUUID == target || $0.title.lowercased().contains(target.lowercased()) }) else {
+	guard var r = findCallRecord(target: target, in: records) else {
 		fputs("Error: Call recording '\(target)' not found.\n", stderr)
 		exit(1)
 	}
 
 	if (r.transcript == nil || r.transcript!.isEmpty) && autoTranscribe {
 		if let audioPath = r.localAudioPath {
-			print("[\(r.noteId)] Transcribing audio on-the-fly...", terminator: " ")
+			print("[\(r.id)] Transcribing audio on-the-fly...", terminator: " ")
 			fflush(stdout)
 			if let res = transcribeAudio(filePath: audioPath, movPath: r.localMovPath, duration: r.durationSeconds, lang: nil) {
 				saveCachedTranscript(
-					noteId: r.noteId,
+					recordId: r.id,
 					noteUUID: r.noteUUID,
 					mediaUUID: r.mediaUUID ?? "",
 					title: r.title,
@@ -768,7 +878,7 @@ func readCall(target: String, autoTranscribe: Bool, jsonOutput: Bool) {
 		}
 	}
 
-	let segments = getCachedSegments(noteId: r.noteId)
+	let segments = getCachedSegments(recordId: r.id)
 
 	if jsonOutput {
 		var segArray: [[String: Any]] = []
@@ -782,8 +892,10 @@ func readCall(target: String, autoTranscribe: Bool, jsonOutput: Bool) {
 			])
 		}
 		let d: [String: Any] = [
-			"id": r.noteId,
+			"id": r.id,
+			"note_id": r.noteId,
 			"uuid": r.noteUUID,
+			"media_uuid": r.mediaUUID ?? "",
 			"title": r.title,
 			"created": formatDate(r.createdAt),
 			"modified": formatDate(r.modifiedAt),
@@ -791,6 +903,7 @@ func readCall(target: String, autoTranscribe: Bool, jsonOutput: Bool) {
 			"duration_formatted": formatDuration(r.durationSeconds),
 			"has_audio": r.localAudioPath != nil,
 			"audio_path": r.localAudioPath ?? "",
+			"mov_path": r.localMovPath ?? "",
 			"audio_size": formatFileSize(filePath: r.localAudioPath),
 			"is_transcribed": r.transcript != nil,
 			"transcript": r.transcript ?? "",
@@ -803,8 +916,9 @@ func readCall(target: String, autoTranscribe: Bool, jsonOutput: Bool) {
 		return
 	}
 
-	print("# Call Recording [\(r.noteId)]")
+	print("# Call Recording [\(r.id)]")
 	print("Title:      \(r.title)")
+	print("Note ID:    \(r.noteId)")
 	print("UUID:       \(r.noteUUID)")
 	print("Date:       \(formatDate(r.createdAt))")
 	print("Duration:   \(formatDuration(r.durationSeconds))")
@@ -821,7 +935,7 @@ func readCall(target: String, autoTranscribe: Bool, jsonOutput: Bool) {
 	} else if let t = r.transcript, !t.isEmpty {
 		print(t)
 	} else {
-		print("(Not transcribed yet. Run `callvault read \(r.noteId) -t` or `transcribe \(r.noteId)`)")
+		print("(Not transcribed yet. Run `callvault read \(r.id) -t` or `transcribe \(r.id)`)")
 	}
 }
 
@@ -832,7 +946,7 @@ func transcribeCall(target: String, lang: String?, force: Bool) {
 	if target == "--all" {
 		toProcess = records
 	} else {
-		guard let match = records.first(where: { String($0.noteId) == target || $0.noteUUID == target || $0.title.lowercased().contains(target.lowercased()) }) else {
+		guard let match = findCallRecord(target: target, in: records) else {
 			fputs("Error: Call recording '\(target)' not found.\n", stderr)
 			exit(1)
 		}
@@ -841,8 +955,8 @@ func transcribeCall(target: String, lang: String?, force: Bool) {
 
 	for r in toProcess {
 		if !force, let cached = r.transcript, !cached.isEmpty {
-			print("[\(r.noteId)] \"\(r.title)\" (Already cached):")
-			let segs = getCachedSegments(noteId: r.noteId)
+			print("[\(r.id)] \"\(r.title)\" (Already cached):")
+			let segs = getCachedSegments(recordId: r.id)
 			if !segs.isEmpty {
 				for s in segs {
 					let spk = s.speaker.isEmpty ? "" : "(\(s.speaker)) "
@@ -856,16 +970,16 @@ func transcribeCall(target: String, lang: String?, force: Bool) {
 		}
 
 		guard let audioPath = r.localAudioPath else {
-			print("[\(r.noteId)] \"\(r.title)\": No local audio file found on disk.")
+			print("[\(r.id)] \"\(r.title)\": No local audio file found on disk.")
 			continue
 		}
 
-		print("[\(r.noteId)] \"\(r.title)\" (\(formatDuration(r.durationSeconds))) transcribing...", terminator: " ")
+		print("[\(r.id)] \"\(r.title)\" (\(formatDuration(r.durationSeconds))) transcribing...", terminator: " ")
 		fflush(stdout)
 
 		if let res = transcribeAudio(filePath: audioPath, movPath: r.localMovPath, duration: r.durationSeconds, lang: lang), !res.transcript.isEmpty {
 			saveCachedTranscript(
-				noteId: r.noteId,
+				recordId: r.id,
 				noteUUID: r.noteUUID,
 				mediaUUID: r.mediaUUID ?? "",
 				title: r.title,
@@ -900,11 +1014,11 @@ func searchCalls(query: String, autoTranscribe: Bool) {
 		for i in 0..<records.count {
 			if records[i].transcript == nil || records[i].transcript!.isEmpty {
 				if let p = records[i].localAudioPath {
-					print("[\(records[i].noteId)] Transcribing \"\(records[i].title)\" for search...", terminator: " ")
+					print("[\(records[i].id)] Transcribing \"\(records[i].title)\" for search...", terminator: " ")
 					fflush(stdout)
 					if let res = transcribeAudio(filePath: p, movPath: records[i].localMovPath, duration: records[i].durationSeconds, lang: nil) {
 						saveCachedTranscript(
-							noteId: records[i].noteId,
+							recordId: records[i].id,
 							noteUUID: records[i].noteUUID,
 							mediaUUID: records[i].mediaUUID ?? "",
 							title: records[i].title,
@@ -984,8 +1098,8 @@ func searchCalls(query: String, autoTranscribe: Bool) {
 
 	// Also check note titles in Notes DB directly
 	for r in records {
-		if r.title.lowercased().contains(cleanQuery.lowercased()) && !matchingNoteIds.contains(r.noteId) {
-			matchingNoteIds.append(r.noteId)
+		if r.title.lowercased().contains(cleanQuery.lowercased()) && !matchingNoteIds.contains(r.id) {
+			matchingNoteIds.append(r.id)
 		}
 	}
 
@@ -999,14 +1113,20 @@ func searchCalls(query: String, autoTranscribe: Bool) {
 		return
 	}
 
-	print("Found \(matchingNoteIds.count) recording(s) matching '\(query)':\n")
+	let matchedRecords = matchingNoteIds.compactMap { id in records.first(where: { $0.id == id }) }
+	if matchedRecords.isEmpty {
+		print("No call recordings found matching '\(query)'.")
+		return
+	}
 
-	for id in matchingNoteIds {
-		guard let r = records.first(where: { $0.noteId == id }) else { continue }
+	print("Found \(matchedRecords.count) recording(s) matching '\(query)':\n")
+
+	for r in matchedRecords {
+		let id = r.id
 		var matchedSnippets: [String] = segMatchesByNote[id] ?? []
 
 		if matchedSnippets.isEmpty {
-			let segs = getCachedSegments(noteId: id)
+			let segs = getCachedSegments(recordId: id)
 			let qLower = cleanQuery.lowercased()
 			for s in segs {
 				if s.text.lowercased().contains(qLower) {
@@ -1028,7 +1148,7 @@ func searchCalls(query: String, autoTranscribe: Bool) {
 			}
 		}
 
-		print("[\(r.noteId)] \(formatDate(r.createdAt)) | \(r.title) (\(formatDuration(r.durationSeconds)))")
+		print("[\(r.id)] \(formatDate(r.createdAt)) | \(r.title) (\(formatDuration(r.durationSeconds)))")
 		if matchedSnippets.isEmpty {
 			print("      Matched Title: \(r.title)\n")
 		} else {
@@ -1048,13 +1168,13 @@ func searchCalls(query: String, autoTranscribe: Bool) {
 
 func clipCall(target: String, startTimeStr: String?, endTimeStr: String?, durationSec: Double?, matchWord: String?, padSec: Double?, outPath: String?) {
 	let records = fetchCallRecords()
-	guard let r = records.first(where: { String($0.noteId) == target || $0.noteUUID == target || $0.title.lowercased().contains(target.lowercased()) }) else {
+	guard let r = findCallRecord(target: target, in: records) else {
 		fputs("Error: Call recording '\(target)' not found.\n", stderr)
 		exit(1)
 	}
 
 	guard let src = r.localAudioPath, FileManager.default.fileExists(atPath: src) else {
-		fputs("Error: Master audio file not found on disk for call [\(r.noteId)].\n", stderr)
+		fputs("Error: Master audio file not found on disk for call [\(r.id)].\n", stderr)
 		exit(1)
 	}
 
@@ -1072,7 +1192,7 @@ func clipCall(target: String, startTimeStr: String?, endTimeStr: String?, durati
 			let matchSQL = "SELECT start_time, end_time FROM transcript_segments_fts WHERE note_id = ? AND transcript_segments_fts MATCH ? ORDER BY start_time ASC LIMIT 1;"
 			var stmt: OpaquePointer?
 			if sqlite3_prepare_v2(db, matchSQL, -1, &stmt, nil) == SQLITE_OK {
-				sqlite3_bind_int64(stmt, 1, r.noteId)
+				sqlite3_bind_int64(stmt, 1, r.id)
 				sqlite3_bind_text(stmt, 2, (sanitized as NSString).utf8String, -1, nil)
 				if sqlite3_step(stmt) == SQLITE_ROW {
 					let st = sqlite3_column_double(stmt, 0)
@@ -1088,7 +1208,7 @@ func clipCall(target: String, startTimeStr: String?, endTimeStr: String?, durati
 		}
 
 		if !matched {
-			let segs = getCachedSegments(noteId: r.noteId)
+			let segs = getCachedSegments(recordId: r.id)
 			if let found = segs.first(where: { $0.text.lowercased().contains(match.lowercased()) }) {
 				finalStart = max(0.0, found.startTime - padding)
 				finalEnd = min(totalDuration, found.endTime + padding)
@@ -1117,7 +1237,7 @@ func clipCall(target: String, startTimeStr: String?, endTimeStr: String?, durati
 	let df = DateFormatter()
 	df.dateFormat = "yyyy-MM-dd"
 	let safeTitle = r.title.replacingOccurrences(of: " ", with: "_").components(separatedBy: CharacterSet.alphanumerics.inverted.subtracting(CharacterSet(charactersIn: "_-"))).joined()
-	let defaultFilename = "\(df.string(from: r.createdAt))_\(safeTitle)_\(r.noteId)_clip_\(formatTime(finalStart).replacingOccurrences(of: ":", with: "m"))s-\(formatTime(finalEnd).replacingOccurrences(of: ":", with: "m"))s.m4a"
+	let defaultFilename = "\(df.string(from: r.createdAt))_\(safeTitle)_\(r.id)_clip_\(formatTime(finalStart).replacingOccurrences(of: ":", with: "m"))s-\(formatTime(finalEnd).replacingOccurrences(of: ":", with: "m"))s.m4a"
 
 	let destPath: String
 	if let out = outPath {
@@ -1135,7 +1255,7 @@ func clipCall(target: String, startTimeStr: String?, endTimeStr: String?, durati
 
 	try? FileManager.default.removeItem(atPath: destPath)
 
-	print("Clipping [\(formatTime(finalStart)) -> \(formatTime(finalEnd))] (\(formatTime(finalEnd - finalStart))) from [\(r.noteId)] \(r.title)...")
+	print("Clipping [\(formatTime(finalStart)) -> \(formatTime(finalEnd))] (\(formatTime(finalEnd - finalStart))) from [\(r.id)] \(r.title)...")
 
 	// Cut losslessly via ffmpeg passthrough if available, otherwise AVAssetExportSession
 	let ffmpegBin = "/opt/homebrew/bin/ffmpeg"
@@ -1266,11 +1386,11 @@ func syncCalls(backupDir: String?, force: Bool) {
 	for r in records {
 		if force || r.transcript == nil || r.transcript!.isEmpty {
 			guard let audioPath = r.localAudioPath else { continue }
-			print("[\(r.noteId)] Transcribing \"\(r.title)\" (\(formatDuration(r.durationSeconds)))...", terminator: " ")
+			print("[\(r.id)] Transcribing \"\(r.title)\" (\(formatDuration(r.durationSeconds)))...", terminator: " ")
 			fflush(stdout)
 			if let res = transcribeAudio(filePath: audioPath, movPath: r.localMovPath, duration: r.durationSeconds, lang: nil) {
 				saveCachedTranscript(
-					noteId: r.noteId,
+					recordId: r.id,
 					noteUUID: r.noteUUID,
 					mediaUUID: r.mediaUUID ?? "",
 					title: r.title,
@@ -1309,6 +1429,7 @@ func syncCalls(backupDir: String?, force: Bool) {
 	let df = DateFormatter()
 	df.dateFormat = "yyyy-MM-dd_HHmm"
 
+	let recordsPerNote = Dictionary(grouping: records, by: { $0.noteId }).mapValues { $0.count }
 	for r in records {
 		guard let src = r.localAudioPath, FileManager.default.fileExists(atPath: src) else { continue }
 		if let attrs = try? FileManager.default.attributesOfItem(atPath: src),
@@ -1317,10 +1438,13 @@ func syncCalls(backupDir: String?, force: Bool) {
 		}
 		let dateStr = df.string(from: r.createdAt)
 		let safeTitle = r.title.replacingOccurrences(of: " ", with: "_").components(separatedBy: CharacterSet.alphanumerics.inverted.subtracting(CharacterSet(charactersIn: "_-"))).joined()
-		let destFilename = "\(dateStr)_\(safeTitle)_\(r.noteId).m4a"
+		let isMulti = (recordsPerNote[r.noteId] ?? 1) > 1
+		let legacyFilename = "\(dateStr)_\(safeTitle)_\(r.noteId).m4a"
+		let legacyPath = (audioDir as NSString).appendingPathComponent(legacyFilename)
+		let destFilename = isMulti ? "\(dateStr)_\(safeTitle)_\(r.noteId)_\(r.id).m4a" : legacyFilename
 		let destPath = (audioDir as NSString).appendingPathComponent(destFilename)
 
-		if !FileManager.default.fileExists(atPath: destPath) {
+		if !FileManager.default.fileExists(atPath: destPath) && (isMulti || !FileManager.default.fileExists(atPath: legacyPath)) {
 			do {
 				try FileManager.default.copyItem(atPath: src, toPath: destPath)
 				backedUpCount += 1
@@ -1360,20 +1484,20 @@ func syncCalls(backupDir: String?, force: Bool) {
 
 func exportCall(target: String, outDestination: String?) {
 	let records = fetchCallRecords()
-	guard let r = records.first(where: { String($0.noteId) == target || $0.noteUUID == target || $0.title.lowercased().contains(target.lowercased()) }) else {
+	guard let r = findCallRecord(target: target, in: records) else {
 		fputs("Error: Call recording '\(target)' not found.\n", stderr)
 		exit(1)
 	}
 
 	guard let src = r.localAudioPath, FileManager.default.fileExists(atPath: src) else {
-		fputs("Error: Audio file not found on disk for note [\(r.noteId)].\n", stderr)
+		fputs("Error: Audio file not found on disk for recording [\(r.id)].\n", stderr)
 		exit(1)
 	}
 
 	let df = DateFormatter()
 	df.dateFormat = "yyyy-MM-dd_HHmm"
 	let safeTitle = r.title.replacingOccurrences(of: " ", with: "_").components(separatedBy: CharacterSet.alphanumerics.inverted.subtracting(CharacterSet(charactersIn: "_-"))).joined()
-	let defaultName = "\(df.string(from: r.createdAt))_\(safeTitle).m4a"
+	let defaultName = "\(df.string(from: r.createdAt))_\(safeTitle)_\(r.id).m4a"
 
 	let destPath: String
 	if let out = outDestination {
@@ -1402,17 +1526,17 @@ func exportCall(target: String, outDestination: String?) {
 
 func playCall(target: String) {
 	let records = fetchCallRecords()
-	guard let r = records.first(where: { String($0.noteId) == target || $0.noteUUID == target || $0.title.lowercased().contains(target.lowercased()) }) else {
+	guard let r = findCallRecord(target: target, in: records) else {
 		fputs("Error: Call recording '\(target)' not found.\n", stderr)
 		exit(1)
 	}
 
 	guard let path = r.localAudioPath, FileManager.default.fileExists(atPath: path) else {
-		fputs("Error: Audio file not found on disk for note [\(r.noteId)].\n", stderr)
+		fputs("Error: Audio file not found on disk for recording [\(r.id)].\n", stderr)
 		exit(1)
 	}
 
-	print("Playing: [\(r.noteId)] \(r.title) (\(formatDuration(r.durationSeconds))) via afplay...")
+	print("Playing: [\(r.id)] \(r.title) (\(formatDuration(r.durationSeconds))) via afplay...")
 	let proc = Process()
 	proc.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
 	proc.arguments = [path]
@@ -1422,7 +1546,7 @@ func playCall(target: String) {
 
 func openCall(target: String) {
 	let records = fetchCallRecords()
-	guard let r = records.first(where: { String($0.noteId) == target || $0.noteUUID == target || $0.title.lowercased().contains(target.lowercased()) }) else {
+	guard let r = findCallRecord(target: target, in: records) else {
 		fputs("Error: Call recording '\(target)' not found.\n", stderr)
 		exit(1)
 	}
@@ -1445,7 +1569,7 @@ func openCall(target: String) {
 		if let err = error {
 			fputs("AppleScript error: \(err)\n", stderr)
 		} else {
-			print("Opened call recording note [\(r.noteId)] in Apple Notes.")
+			print("Opened call recording [\(r.id)] (note \(r.noteId)) in Apple Notes.")
 		}
 	}
 }
