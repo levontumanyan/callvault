@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import SQLite3
 import Speech
 import AVFoundation
@@ -1372,13 +1373,88 @@ func emitInfluxHeartbeat(status: Int, totalCalls: Int, transcribedCount: Int, ba
 	return false
 }
 
-func syncCalls(backupDir: String?, force: Bool) {
+func notesDatabaseFingerprint() -> (mtime: TimeInterval, size: Int64) {
+	let fm = FileManager.default
+	var maxMtime: TimeInterval = 0
+	var totalSize: Int64 = 0
+	for suffix in ["", "-wal", "-shm"] {
+		let path = notesDBPath + suffix
+		if let attrs = try? fm.attributesOfItem(atPath: path) {
+			if let m = attrs[.modificationDate] as? Date {
+				maxMtime = max(maxMtime, m.timeIntervalSince1970)
+			}
+			if let sz = attrs[.size] as? Int64 {
+				totalSize += sz
+			}
+		}
+	}
+	return (maxMtime, totalSize)
+}
+
+func wakeAppleNotesIfNeeded() -> Bool {
+	if ProcessInfo.processInfo.environment["CALLVAULT_NOTES_DIR"] != nil {
+		return false
+	}
+	if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Notes").isEmpty {
+		return false
+	}
+
+	print("Apple Notes is not running; launching silently in background to sync iCloud...")
+	let before = notesDatabaseFingerprint()
+
+	let proc = Process()
+	proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+	proc.arguments = ["-g", "-j", "-a", "Notes"]
+	do {
+		try proc.run()
+		proc.waitUntilExit()
+	} catch {
+		fputs("Warning: Failed to launch Apple Notes: \(error.localizedDescription)\n", stderr)
+		return false
+	}
+
+	// Wait at least 5s for CloudKit check, extending while NoteStore.sqlite* is actively updating (up to 30s).
+	let minWait = 5
+	let settleThreshold = 4
+	let maxWait = 30
+	var last = before
+	var quietSeconds = 0
+
+	for elapsed in 1...maxWait {
+		Thread.sleep(forTimeInterval: 1.0)
+		let current = notesDatabaseFingerprint()
+		if current.mtime != last.mtime || current.size != last.size {
+			last = current
+			quietSeconds = 0
+		} else {
+			quietSeconds += 1
+		}
+		if elapsed >= minWait && quietSeconds >= settleThreshold {
+			break
+		}
+	}
+
+	return true
+}
+
+func terminateAppleNotesIfLaunched(_ didLaunch: Bool) {
+	guard didLaunch else { return }
+	for app in NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Notes") {
+		app.terminate()
+	}
+}
+
+func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 	let startClock = Date()
 	let logDF = DateFormatter()
 	logDF.dateFormat = "yyyy-MM-dd HH:mm:ss"
 
 	print("[\(logDF.string(from: startClock))] === Call Recordings Sync & Backup ===")
 	ensureLocalDatabase()
+
+	let didLaunchNotes = wakeNotes ? wakeAppleNotesIfNeeded() : false
+	defer { terminateAppleNotesIfLaunched(didLaunchNotes) }
+
 	let records = fetchCallRecords()
 	print("Total recordings in Apple Notes: \(records.count)")
 
@@ -1585,7 +1661,7 @@ func printUsage() {
 	  callvault read <id|title> [-t|--transcribe] [--json]
 	  callvault search "<query>" [-t|--transcribe]
 	  callvault clip <id> [clip-options]
-	  callvault sync [--backup-dir <dir>] [--force]
+	  callvault sync [--backup-dir <dir>] [--force] [--no-wake-notes]
 	  callvault transcribe <id|--all> [--lang <code>] [--force]
 	  callvault export <id> [--out <dir|file>]
 	  callvault play <id>
@@ -1623,6 +1699,7 @@ func printUsage() {
 	  --force          Force re-transcription or re-backup even if already cached
 	  --lang <code>    Language code for speech recognition (e.g. en-US, es; default: en-US)
 	  --backup-dir <d> Custom backup folder (defaults to Google Drive/callvault)
+	  --no-wake-notes  Skip launching Apple Notes in the background before syncing
 	  --out <path>     Output folder or filepath for export (default: current directory)
 	  --help, -h       Show this help message
 
@@ -1742,6 +1819,7 @@ func main() {
 	case "sync":
 		var backupDir: String? = nil
 		var force = false
+		var wakeNotes = true
 		var i = 2
 		while i < args.count {
 			if (args[i] == "--backup-dir" || args[i] == "-b") && i + 1 < args.count {
@@ -1749,10 +1827,12 @@ func main() {
 				i += 1
 			} else if args[i] == "--force" {
 				force = true
+			} else if args[i] == "--no-wake-notes" {
+				wakeNotes = false
 			}
 			i += 1
 		}
-		syncCalls(backupDir: backupDir, force: force)
+		syncCalls(backupDir: backupDir, force: force, wakeNotes: wakeNotes)
 
 	case "transcribe":
 		guard args.count >= 3 else {

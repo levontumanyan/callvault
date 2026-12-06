@@ -123,6 +123,7 @@ Grant permissions under **System Settings > Privacy & Security** to the **termin
 1. **Full Disk Access** (required for reading `NoteStore.sqlite` and audio attachments)
    - Without it, `callvault` fails with `Error opening Notes database: authorization denied` (or `unable to open database file`) or returns `0` recordings.
    - Enable your terminal app (and `~/.local/bin/callvault` for `launchd` — press `Cmd+Shift+G` in the file picker to navigate to hidden `~/.local/bin`) under **System Settings > Privacy & Security > Full Disk Access**, then **fully quit and restart** the terminal.
+   - After rebuilding/upgrading `callvault`, toggle Full Disk Access off and back on for `~/.local/bin/callvault` (ad-hoc SwiftPM builds generate a new binary signature).
 2. **Files and Folders (Google Drive)** (required for `sync` when backing up to Google Drive)
    - First `sync` triggers a one-time macOS prompt: *"“callvault” wants to access files managed by “Google Drive”"* — click **Allow**.
 3. **Speech Recognition** (required for `transcribe`, `read -t`, `search -t`, `sync`)
@@ -130,7 +131,7 @@ Grant permissions under **System Settings > Privacy & Security** to the **termin
    - Ensure on-device dictation/speech models are downloaded for your language in **System Settings > Keyboard > Dictation**.
 4. **Automation -> Notes** (required only for `callvault open <id>`)
    - First run of `open` prompts to allow your terminal to control **Notes**. Manage under **System Settings > Privacy & Security > Automation**.
-5. **iCloud Sync**: Make sure Apple Notes is signed into iCloud and has finished downloading call recordings on your Mac (open the Notes app once if recent calls are missing).
+5. **iCloud Sync**: `callvault sync` automatically launches Apple Notes silently in the background (hidden, without stealing focus) if it isn't running, waits for `NoteStore.sqlite` to settle, and quits Notes afterward if `callvault` started it. Pass `--no-wake-notes` to disable this behavior.
 
 # Data & Storage
 
