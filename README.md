@@ -123,7 +123,7 @@ Grant permissions under **System Settings > Privacy & Security** to the **termin
 1. **Full Disk Access** (required for reading `NoteStore.sqlite` and audio attachments)
    - Without it, `callvault` fails with `Error opening Notes database: authorization denied` (or `unable to open database file`) or returns `0` recordings.
    - Enable your terminal app (and `~/.local/bin/callvault` for `launchd` — press `Cmd+Shift+G` in the file picker to navigate to hidden `~/.local/bin`) under **System Settings > Privacy & Security > Full Disk Access**, then **fully quit and restart** the terminal.
-   - After rebuilding/upgrading `callvault`, toggle Full Disk Access off and back on for `~/.local/bin/callvault` (ad-hoc SwiftPM builds generate a new binary signature).
+   - After rebuilding/upgrading `callvault`, ad-hoc SwiftPM builds change binary signature and require re-toggling Full Disk Access. To avoid this permanently, run `./install.sh --create-cert` once to create a local `"CallVault Local"` Code Signing certificate in your login Keychain — future `./install.sh` runs auto-sign with it so Full Disk Access persists across upgrades.
 2. **Files and Folders (Google Drive)** (required for `sync` when backing up to Google Drive)
    - First `sync` triggers a one-time macOS prompt: *"“callvault” wants to access files managed by “Google Drive”"* — click **Allow**.
 3. **Speech Recognition** (required for `transcribe`, `read -t`, `search -t`, `sync`)
