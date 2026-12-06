@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-	name: "call-recordings",
+	name: "callvault",
 	platforms: [
 		.macOS(.v14)
 	],
 	products: [
-		.executable(name: "call-recordings", targets: ["call-recordings"])
+		.executable(name: "callvault", targets: ["callvault"])
 	],
 	targets: [
 		.executableTarget(
-			name: "call-recordings",
-			path: "Sources/call-recordings"
+			name: "callvault",
+			path: "Sources/callvault"
 		)
 	]
 )

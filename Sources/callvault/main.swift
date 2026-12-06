@@ -4,7 +4,7 @@ import Speech
 import AVFoundation
 
 // ============================================================================
-// call-recordings: CLI to list, inspect, transcribe, search, clip, and backup
+// callvault: CLI to list, inspect, transcribe, search, clip, and backup
 // iPhone call recordings from Apple Notes.
 // Features: FTS5 Porter search, Dual-Track Speaker Diarization, Audio Clipping
 // ============================================================================
@@ -43,7 +43,8 @@ let notesBaseDir = ("~/Library/Group Containers/group.com.apple.notes" as NSStri
 let notesDBPath = (notesBaseDir as NSString).appendingPathComponent("NoteStore.sqlite")
 
 let cacheDir: String = {
-	let path = ("~/.local/share/call-recordings" as NSString).expandingTildeInPath
+	let raw = ProcessInfo.processInfo.environment["CALLVAULT_DATA_DIR"] ?? "~/.local/share/callvault"
+	let path = (raw as NSString).expandingTildeInPath
 	try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: nil)
 	return path
 }()
@@ -83,7 +84,7 @@ func parseTime(_ str: String) -> Double? {
 }
 
 func resolveGoogleDriveDir() -> String? {
-	if let env = ProcessInfo.processInfo.environment["CALL_RECORDINGS_BACKUP_DIR"], !env.isEmpty {
+	if let env = ProcessInfo.processInfo.environment["CALLVAULT_BACKUP_DIR"], !env.isEmpty {
 		let expanded = (env as NSString).expandingTildeInPath
 		if FileManager.default.fileExists(atPath: expanded) {
 			return expanded
@@ -116,7 +117,7 @@ func resolveGoogleDriveDir() -> String? {
 func ensureLocalDatabase() {
 	if !FileManager.default.fileExists(atPath: transcriptDBPath) {
 		if let gdrive = resolveGoogleDriveDir() {
-			let remoteDB = ((gdrive as NSString).appendingPathComponent("call-recordings") as NSString).appendingPathComponent("transcripts.sqlite")
+			let remoteDB = ((gdrive as NSString).appendingPathComponent("callvault") as NSString).appendingPathComponent("transcripts.sqlite")
 			if FileManager.default.fileExists(atPath: remoteDB) {
 				try? FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true, attributes: nil)
 				if (try? FileManager.default.copyItem(atPath: remoteDB, toPath: transcriptDBPath)) != nil {
@@ -817,7 +818,7 @@ func readCall(target: String, autoTranscribe: Bool, jsonOutput: Bool) {
 	} else if let t = r.transcript, !t.isEmpty {
 		print(t)
 	} else {
-		print("(Not transcribed yet. Run `call-recordings read \(r.noteId) -t` or `transcribe \(r.noteId)`)")
+		print("(Not transcribed yet. Run `callvault read \(r.noteId) -t` or `transcribe \(r.noteId)`)")
 	}
 }
 
@@ -990,7 +991,7 @@ func searchCalls(query: String, autoTranscribe: Bool) {
 	if matchingNoteIds.isEmpty {
 		print("No call recordings found matching '\(query)'.")
 		if untranscribedCount > 0 {
-			print("Notice: \(untranscribedCount) recording(s) have not been transcribed yet. Run `call-recordings search \"\(query)\" -t` or `call-recordings sync`.")
+			print("Notice: \(untranscribedCount) recording(s) have not been transcribed yet. Run `callvault search \"\(query)\" -t` or `callvault sync`.")
 		}
 		return
 	}
@@ -1036,7 +1037,7 @@ func searchCalls(query: String, autoTranscribe: Bool) {
 	}
 
 	if untranscribedCount > 0 {
-		print("Note: \(untranscribedCount) other recording(s) are not yet transcribed. Run `call-recordings sync` to index all recordings.")
+		print("Note: \(untranscribedCount) other recording(s) are not yet transcribed. Run `callvault sync` to index all recordings.")
 	}
 }
 
@@ -1187,7 +1188,7 @@ func clipCall(target: String, startTimeStr: String?, endTimeStr: String?, durati
 // MARK: - Sync & Backup
 
 func emitInfluxHeartbeat(status: Int, totalCalls: Int, transcribedCount: Int, backedUpCount: Int, audioSizeMB: Double, durationSec: Double) -> Bool {
-	let envPath = ("~/.config/call-recordings/influx.env" as NSString).expandingTildeInPath
+	let envPath = ("~/.config/callvault/influx.env" as NSString).expandingTildeInPath
 	guard let contents = try? String(contentsOfFile: envPath, encoding: .utf8) else {
 		return false
 	}
@@ -1219,7 +1220,7 @@ func emitInfluxHeartbeat(status: Int, totalCalls: Int, transcribedCount: Int, ba
 	guard let url = comps.url else { return false }
 
 	let payload = String(
-		format: "client_sync,host=macbook,task=call-recordings status=%di,duration_sec=%.2f,total_calls=%di,transcribed_count=%di,backed_up_count=%di,audio_size_mb=%.2f",
+		format: "client_sync,host=macbook,task=callvault status=%di,duration_sec=%.2f,total_calls=%di,transcribed_count=%di,backed_up_count=%di,audio_size_mb=%.2f",
 		status, durationSec, totalCalls, transcribedCount, backedUpCount, audioSizeMB
 	)
 
@@ -1288,7 +1289,7 @@ func syncCalls(backupDir: String?, force: Bool) {
 	if let custom = backupDir, !custom.isEmpty {
 		targetBackupBase = (custom as NSString).expandingTildeInPath
 	} else if let gdrive = resolveGoogleDriveDir() {
-		targetBackupBase = ((gdrive as NSString).appendingPathComponent("call-recordings") as NSString).expandingTildeInPath
+		targetBackupBase = ((gdrive as NSString).appendingPathComponent("callvault") as NSString).expandingTildeInPath
 	} else {
 		print("Notice: Google Drive mount not detected and no --backup-dir specified.")
 		print("Transcriptions completed and saved to local SQLite database.")
@@ -1451,18 +1452,18 @@ func openCall(target: String) {
 
 func printUsage() {
 	let usage = """
-	call-recordings - CLI to access, transcribe, search, clip, and backup iPhone call recordings
+	callvault - CLI to access, transcribe, search, clip, and backup iPhone call recordings
 
 	Usage:
-	  call-recordings [list] [options]
-	  call-recordings read <id|title> [-t|--transcribe] [--json]
-	  call-recordings search "<query>" [-t|--transcribe]
-	  call-recordings clip <id> [clip-options]
-	  call-recordings sync [--backup-dir <dir>] [--force]
-	  call-recordings transcribe <id|--all> [--lang <code>] [--force]
-	  call-recordings export <id> [--out <dir|file>]
-	  call-recordings play <id>
-	  call-recordings open <id>
+	  callvault [list] [options]
+	  callvault read <id|title> [-t|--transcribe] [--json]
+	  callvault search "<query>" [-t|--transcribe]
+	  callvault clip <id> [clip-options]
+	  callvault sync [--backup-dir <dir>] [--force]
+	  callvault transcribe <id|--all> [--lang <code>] [--force]
+	  callvault export <id> [--out <dir|file>]
+	  callvault play <id>
+	  callvault open <id>
 
 	Commands:
 	  list          List call recordings with date, duration, size, and transcripts (default)
@@ -1495,19 +1496,19 @@ func printUsage() {
 	  -t, --transcribe Auto-transcribe recording on-the-fly if not already cached
 	  --force          Force re-transcription or re-backup even if already cached
 	  --lang <code>    Language code for speech recognition (e.g. en-US, es; default: en-US)
-	  --backup-dir <d> Custom backup folder (defaults to Google Drive/call-recordings)
+	  --backup-dir <d> Custom backup folder (defaults to Google Drive/callvault)
 	  --out <path>     Output folder or filepath for export (default: current directory)
 	  --help, -h       Show this help message
 
 	Examples:
-	  call-recordings
-	  call-recordings list --today
-	  call-recordings read 622 -t
-	  call-recordings search "not allow"
-	  call-recordings clip 622 --start 00:00 --end 00:22
-	  call-recordings clip 622 --match "allow" --pad 8
-	  call-recordings sync
-	  call-recordings play 622
+	  callvault
+	  callvault list --today
+	  callvault read 622 -t
+	  callvault search "not allow"
+	  callvault clip 622 --start 00:00 --end 00:22
+	  callvault clip 622 --match "allow" --pad 8
+	  callvault sync
+	  callvault play 622
 	"""
 	print(usage)
 }
@@ -1558,7 +1559,7 @@ func main() {
 
 	case "read":
 		guard args.count >= 3 else {
-			fputs("Usage: call-recordings read <id|title> [-t|--transcribe] [--json]\n", stderr)
+			fputs("Usage: callvault read <id|title> [-t|--transcribe] [--json]\n", stderr)
 			exit(1)
 		}
 		let target = args[2]
@@ -1568,7 +1569,7 @@ func main() {
 
 	case "search":
 		guard args.count >= 3 else {
-			fputs("Usage: call-recordings search \"<query>\" [-t|--transcribe]\n", stderr)
+			fputs("Usage: callvault search \"<query>\" [-t|--transcribe]\n", stderr)
 			exit(1)
 		}
 		let query = args[2]
@@ -1577,7 +1578,7 @@ func main() {
 
 	case "clip":
 		guard args.count >= 3 else {
-			fputs("Usage: call-recordings clip <id|title> [--start <time>] [--end <time>] [--match <word>] [--pad <sec>] [--out <dest>]\n", stderr)
+			fputs("Usage: callvault clip <id|title> [--start <time>] [--end <time>] [--match <word>] [--pad <sec>] [--out <dest>]\n", stderr)
 			exit(1)
 		}
 		let target = args[2]
@@ -1629,7 +1630,7 @@ func main() {
 
 	case "transcribe":
 		guard args.count >= 3 else {
-			fputs("Usage: call-recordings transcribe <id|--all> [--lang <code>] [--force]\n", stderr)
+			fputs("Usage: callvault transcribe <id|--all> [--lang <code>] [--force]\n", stderr)
 			exit(1)
 		}
 		let target = args[2]
@@ -1649,7 +1650,7 @@ func main() {
 
 	case "export":
 		guard args.count >= 3 else {
-			fputs("Usage: call-recordings export <id> [--out <dir|file>]\n", stderr)
+			fputs("Usage: callvault export <id> [--out <dir|file>]\n", stderr)
 			exit(1)
 		}
 		let target = args[2]
@@ -1666,14 +1667,14 @@ func main() {
 
 	case "play":
 		guard args.count >= 3 else {
-			fputs("Usage: call-recordings play <id>\n", stderr)
+			fputs("Usage: callvault play <id>\n", stderr)
 			exit(1)
 		}
 		playCall(target: args[2])
 
 	case "open":
 		guard args.count >= 3 else {
-			fputs("Usage: call-recordings open <id>\n", stderr)
+			fputs("Usage: callvault open <id>\n", stderr)
 			exit(1)
 		}
 		openCall(target: args[2])
@@ -1683,7 +1684,7 @@ func main() {
 			let autoTranscribe = args.contains("-t") || args.contains("--transcribe")
 			readCall(target: sub, autoTranscribe: autoTranscribe, jsonOutput: args.contains("--json"))
 		} else {
-			fputs("Unknown command: '\(sub)'. Run 'call-recordings --help' for usage.\n", stderr)
+			fputs("Unknown command: '\(sub)'. Run 'callvault --help' for usage.\n", stderr)
 			exit(1)
 		}
 	}
