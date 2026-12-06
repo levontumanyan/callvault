@@ -18,11 +18,19 @@ iOS 18+ records phone calls directly into Apple Notes (`Call Recordings`), synci
 
 Requires **macOS 14 (Sonoma) or later** and Xcode Command Line Tools (`xcode-select --install`).
 
-## Build from source (Swift Package Manager)
+## Quick Install (binary + nightly sync)
 
 ```sh
 git clone https://github.com/levontumanyan/callvault.git
 cd callvault
+./install.sh
+```
+
+This compiles the release binary, installs it to `~/.local/bin/callvault`, and installs the nightly `launchd` sync job (pass `--no-launchd` for binary-only, `--prefix /usr/local/bin` for a custom directory, or `--uninstall` to remove both). Make sure `~/.local/bin` is on your `$PATH`.
+
+## Manual build (Swift Package Manager)
+
+```sh
 swift build -c release
 cp .build/release/callvault /usr/local/bin/callvault
 ```

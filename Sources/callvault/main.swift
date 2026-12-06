@@ -39,16 +39,18 @@ enum DateFilter {
 
 // MARK: - Paths & Helpers
 
+let appName = "callvault"
 let notesBaseDir = ("~/Library/Group Containers/group.com.apple.notes" as NSString).expandingTildeInPath
 let notesDBPath = (notesBaseDir as NSString).appendingPathComponent("NoteStore.sqlite")
 
 let cacheDir: String = {
-	let raw = ProcessInfo.processInfo.environment["CALLVAULT_DATA_DIR"] ?? "~/.local/share/callvault"
+	let raw = ProcessInfo.processInfo.environment["CALLVAULT_DATA_DIR"] ?? "~/.local/share/\(appName)"
 	let path = (raw as NSString).expandingTildeInPath
 	try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true, attributes: nil)
 	return path
 }()
 let transcriptDBPath = (cacheDir as NSString).appendingPathComponent("transcripts.sqlite")
+let influxEnvPath = ("~/.config/\(appName)/influx.env" as NSString).expandingTildeInPath
 
 func columnText(_ stmt: OpaquePointer?, _ index: Int32) -> String {
 	if let ptr = sqlite3_column_text(stmt, index) {
@@ -83,32 +85,33 @@ func parseTime(_ str: String) -> Double? {
 	return nil
 }
 
-func resolveGoogleDriveDir() -> String? {
+func resolveDefaultBackupDir() -> String? {
 	if let env = ProcessInfo.processInfo.environment["CALLVAULT_BACKUP_DIR"], !env.isEmpty {
-		let expanded = (env as NSString).expandingTildeInPath
-		if FileManager.default.fileExists(atPath: expanded) {
-			return expanded
-		}
+		return (env as NSString).expandingTildeInPath
 	}
 	let cloudStorage = ("~/Library/CloudStorage" as NSString).expandingTildeInPath
 	if let items = try? FileManager.default.contentsOfDirectory(atPath: cloudStorage) {
 		for item in items where item.hasPrefix("GoogleDrive-") && !item.contains("(") {
 			let myDrive = ((cloudStorage as NSString).appendingPathComponent(item) as NSString).appendingPathComponent("My Drive")
 			if FileManager.default.fileExists(atPath: myDrive) {
-				return myDrive
+				return (myDrive as NSString).appendingPathComponent(appName)
 			}
 		}
 		for item in items where item.hasPrefix("GoogleDrive-") {
 			let myDrive = ((cloudStorage as NSString).appendingPathComponent(item) as NSString).appendingPathComponent("My Drive")
 			if FileManager.default.fileExists(atPath: myDrive) {
-				return myDrive
+				return (myDrive as NSString).appendingPathComponent(appName)
 			}
 		}
 	}
 	let classic = ("~/Google Drive/My Drive" as NSString).expandingTildeInPath
-	if FileManager.default.fileExists(atPath: classic) { return classic }
+	if FileManager.default.fileExists(atPath: classic) {
+		return (classic as NSString).appendingPathComponent(appName)
+	}
 	let classic2 = ("~/Google Drive" as NSString).expandingTildeInPath
-	if FileManager.default.fileExists(atPath: classic2) { return classic2 }
+	if FileManager.default.fileExists(atPath: classic2) {
+		return (classic2 as NSString).appendingPathComponent(appName)
+	}
 	return nil
 }
 
@@ -116,12 +119,12 @@ func resolveGoogleDriveDir() -> String? {
 
 func ensureLocalDatabase() {
 	if !FileManager.default.fileExists(atPath: transcriptDBPath) {
-		if let gdrive = resolveGoogleDriveDir() {
-			let remoteDB = ((gdrive as NSString).appendingPathComponent("callvault") as NSString).appendingPathComponent("transcripts.sqlite")
+		if let backupBase = resolveDefaultBackupDir() {
+			let remoteDB = (backupBase as NSString).appendingPathComponent("transcripts.sqlite")
 			if FileManager.default.fileExists(atPath: remoteDB) {
 				try? FileManager.default.createDirectory(atPath: cacheDir, withIntermediateDirectories: true, attributes: nil)
 				if (try? FileManager.default.copyItem(atPath: remoteDB, toPath: transcriptDBPath)) != nil {
-					print("Restored call database snapshot from Google Drive.")
+					print("Restored call database snapshot from backup.")
 				}
 			}
 		}
@@ -1188,8 +1191,7 @@ func clipCall(target: String, startTimeStr: String?, endTimeStr: String?, durati
 // MARK: - Sync & Backup
 
 func emitInfluxHeartbeat(status: Int, totalCalls: Int, transcribedCount: Int, backedUpCount: Int, audioSizeMB: Double, durationSec: Double) -> Bool {
-	let envPath = ("~/.config/callvault/influx.env" as NSString).expandingTildeInPath
-	guard let contents = try? String(contentsOfFile: envPath, encoding: .utf8) else {
+	guard let contents = try? String(contentsOfFile: influxEnvPath, encoding: .utf8) else {
 		return false
 	}
 
@@ -1220,7 +1222,7 @@ func emitInfluxHeartbeat(status: Int, totalCalls: Int, transcribedCount: Int, ba
 	guard let url = comps.url else { return false }
 
 	let payload = String(
-		format: "client_sync,host=macbook,task=callvault status=%di,duration_sec=%.2f,total_calls=%di,transcribed_count=%di,backed_up_count=%di,audio_size_mb=%.2f",
+		format: "client_sync,host=macbook,task=\(appName) status=%di,duration_sec=%.2f,total_calls=%di,transcribed_count=%di,backed_up_count=%di,audio_size_mb=%.2f",
 		status, durationSec, totalCalls, transcribedCount, backedUpCount, audioSizeMB
 	)
 
@@ -1288,8 +1290,8 @@ func syncCalls(backupDir: String?, force: Bool) {
 	let targetBackupBase: String
 	if let custom = backupDir, !custom.isEmpty {
 		targetBackupBase = (custom as NSString).expandingTildeInPath
-	} else if let gdrive = resolveGoogleDriveDir() {
-		targetBackupBase = ((gdrive as NSString).appendingPathComponent("callvault") as NSString).expandingTildeInPath
+	} else if let defaultBackup = resolveDefaultBackupDir() {
+		targetBackupBase = defaultBackup
 	} else {
 		print("Notice: Google Drive mount not detected and no --backup-dir specified.")
 		print("Transcriptions completed and saved to local SQLite database.")
