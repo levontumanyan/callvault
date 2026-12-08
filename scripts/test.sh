@@ -150,6 +150,8 @@ SQL
 
 export CALLVAULT_NOTES_DIR="$NOTES_DIR"
 export CALLVAULT_DATA_DIR="$DATA_DIR"
+export CALLVAULT_CONFIG_DIR="$TMP_DIR/config"
+unset CALLVAULT_BACKUP_DIR
 
 LIST_JSON="$("$BIN" list --all --json)"
 LIST_JSON="$LIST_JSON" uv run python - <<'PY'
@@ -205,4 +207,15 @@ if echo "$SEARCH_BETA" | grep -q "\[203\]"; then
 	exit 1
 fi
 echo "PASS: FTS5 search after migration"
+
+# Persistent config (backup-dir set, read, env override, unset)
+test "$("$BIN" config backup-dir)" = "(not set)"
+"$BIN" config backup-dir "$TMP_DIR/my backups/callvault" >/dev/null
+test "$("$BIN" config backup-dir)" = "$TMP_DIR/my backups/callvault"
+grep -Fxq "CALLVAULT_BACKUP_DIR=$TMP_DIR/my backups/callvault" "$CALLVAULT_CONFIG_DIR/config.env"
+test "$(CALLVAULT_BACKUP_DIR="$TMP_DIR/override" "$BIN" config backup-dir)" = "$TMP_DIR/override"
+"$BIN" config backup-dir --unset >/dev/null
+test "$("$BIN" config backup-dir)" = "(not set)"
+echo "PASS: config backup-dir persistence, env override, and unset"
+
 echo "ALL TESTS PASSED"

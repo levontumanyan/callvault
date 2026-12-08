@@ -60,7 +60,7 @@ callvault
   - *Pros:* Zero background jobs or extra TCC permissions; run `callvault sync` manually whenever you want.
   - *Cons:* New calls aren't transcribed or backed up automatically.
 - **Automated (`./install.sh --launchd`) — Binary + nightly `launchd` sync (23:00)**
-  - *Pros:* Hands-free nightly transcription and backup (audio + SQLite snapshot) to Google Drive or `--backup-dir`.
+  - *Pros:* Hands-free nightly transcription and optional backup (audio + SQLite snapshot) to any local or cloud-synced folder.
   - *Cons:* Background LaunchAgents don't inherit terminal permissions, so you must grant **Full Disk Access** (and **Speech Recognition**) directly to `~/.local/bin/callvault` — pass `--create-cert` once to keep Full Disk Access intact across upgrades.
 
 Pass `--uninstall` to `./install.sh` to remove both the binary and the LaunchAgent.
@@ -79,7 +79,7 @@ cp .build/release/callvault ~/.local/bin/callvault
 - **Dual-Track Speaker Diarization**: Uses the two-channel `.MOV` recording captured by iOS (Track 0 = local microphone, Track 1 = remote telephony) to label segments as `(You)` vs `(Remote)`.
 - **FTS5 Full-Text Search**: Porter-stemmed SQLite FTS5 search (`~/.local/share/callvault/transcripts.sqlite`) across all transcripts and timestamped segments.
 - **Lossless Audio Clipping**: Extract `.m4a` excerpts by timestamp (`--start` / `--end` / `--duration`) or around a spoken keyword (`--match "<word>" --pad <sec>`), using `ffmpeg` stream copy when installed or `AVAssetExportSession` passthrough.
-- **Nightly Sync & Backup (`launchd`)**: `sync` wakes Apple Notes silently for iCloud sync, transcribes new calls, copies `.m4a` archives, and writes a consistent SQLite snapshot to Google Drive (or any `--backup-dir`).
+- **Nightly Sync & Backup (`launchd`)**: `sync` wakes Apple Notes silently for iCloud sync, transcribes new calls, and optionally copies `.m4a` archives + a consistent SQLite snapshot to any configured local or cloud drive folder.
 - **Zero Third-Party Dependencies**: Pure Swift using only Apple system frameworks (`Foundation`, `AppKit`, `SQLite3`, `Speech`, `AVFoundation`).
 
 # Usage Examples
@@ -112,7 +112,11 @@ callvault open 622
 callvault transcribe 622 --lang en-US
 callvault transcribe --all
 
-# Transcribe new calls and back up audio + SQLite snapshot to Google Drive
+# Configure a persistent backup directory (local or cloud-synced folder)
+callvault config backup-dir ~/Backups/callvault
+callvault config
+
+# Transcribe new calls and back up audio + SQLite snapshot
 callvault sync
 callvault sync --backup-dir ~/Backups/callvault
 ```
@@ -122,7 +126,7 @@ callvault sync --backup-dir ~/Backups/callvault
 `callvault` includes a self-contained macOS LaunchAgent template ([`launchd/com.callvault.sync.plist.template`](launchd/com.callvault.sync.plist.template)) and installer ([`scripts/install-launchd.sh`](scripts/install-launchd.sh)).
 
 ```sh
-# Install binary + nightly sync at 23:00 (auto-detects Google Drive)
+# Install binary + nightly sync at 23:00 (uses backup-dir from config.env if set)
 ./install.sh --launchd
 
 # Or customize schedule / backup directory
@@ -148,8 +152,8 @@ Grant permissions under **System Settings > Privacy & Security** to the **termin
    - Without it, `callvault` fails with `Error opening Notes database: authorization denied` (or `unable to open database file`) or returns `0` recordings.
    - Enable your terminal app (and `~/.local/bin/callvault` for `launchd` — press `Cmd+Shift+G` in the file picker to navigate to `~/.local/bin`) under **System Settings > Privacy & Security > Full Disk Access**, then **fully quit and restart** the terminal.
    - Ad-hoc SwiftPM builds change binary signature on rebuild and require re-toggling Full Disk Access. Run `./install.sh --create-cert` (or `./install.sh --launchd --create-cert`) once to create a local `"CallVault Local"` Code Signing certificate in your login Keychain so Full Disk Access persists across upgrades.
-2. **Files and Folders (Google Drive)** (required for `sync` when backing up to Google Drive)
-   - First `sync` triggers a one-time macOS prompt: *"“callvault” wants to access files managed by “Google Drive”"* — click **Allow**.
+2. **Files and Folders (Cloud Drives)** (required for `sync` when backing up to a cloud-synced folder)
+   - First `sync` to a cloud storage mount may trigger a one-time macOS prompt to allow access — click **Allow**.
 3. **Speech Recognition** (required for `transcribe`, `read -t`, `search -t`, `sync`)
    - First transcription triggers a macOS permission prompt. If denied or running headlessly, enable your terminal / binary under **System Settings > Privacy & Security > Speech Recognition**.
    - Ensure on-device dictation/speech models are downloaded for your language in **System Settings > Keyboard > Dictation**.
@@ -162,7 +166,8 @@ Grant permissions under **System Settings > Privacy & Security** to the **termin
 - **Source (read-only)**: `~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite`
 - **Local transcript cache & FTS5 index**: `~/.local/share/callvault/transcripts.sqlite` (override with `CALLVAULT_DATA_DIR`)
 - **Nightly sync log**: `~/.local/share/callvault/sync.log`
-- **Backup destination**: Auto-detects `~/Library/CloudStorage/GoogleDrive-*/My Drive/callvault` (override with `--backup-dir` or `CALLVAULT_BACKUP_DIR`).
+- **Config file**: `~/.config/callvault/config.env` (set via `callvault config backup-dir <dir>`)
+- **Backup destination**: Configured via `callvault config backup-dir <dir>` (any local or cloud-synced folder), `CALLVAULT_BACKUP_DIR`, or `--backup-dir` (highest priority). If unset, `callvault sync` transcribes locally without backing up.
 
 ## Optional InfluxDB Telemetry
 

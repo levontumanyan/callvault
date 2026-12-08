@@ -26,7 +26,7 @@ Options:
   --bin <path>         Path to compiled callvault binary (default: auto-detected)
   --hour <0-23>        Hour to run daily sync in 24h local time (default: 23)
   --minute <0-59>      Minute to run daily sync (default: 0)
-  --backup-dir <dir>   Custom backup destination (default: auto-detect Google Drive)
+  --backup-dir <dir>   Custom backup destination (default: uses ~/.config/callvault/config.env)
   --uninstall          Unload and remove ~/Library/LaunchAgents/com.callvault.sync.plist
   -h, --help           Show this help message
 

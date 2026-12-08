@@ -24,7 +24,7 @@ Options:
   --launchd            Also install the nightly launchd sync LaunchAgent
   --hour <0-23>        Hour for nightly sync in 24h local time (default: 23, with --launchd)
   --minute <0-59>      Minute for nightly sync (default: 0, with --launchd)
-  --backup-dir <dir>   Custom backup destination (default: auto-detect Google Drive)
+  --backup-dir <dir>   Custom backup destination (default: uses ~/.config/callvault/config.env)
   --sign <identity>    Code-sign binary with Keychain identity (default: "CallVault Local")
   --create-cert        Create and trust a local self-signed Code Signing cert if missing
   --no-sign            Skip code signing (uses default ad-hoc signature)

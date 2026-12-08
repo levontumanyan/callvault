@@ -55,7 +55,12 @@ let cacheDir: String = {
 	return path
 }()
 let transcriptDBPath = (cacheDir as NSString).appendingPathComponent("transcripts.sqlite")
-let influxEnvPath = ("~/.config/\(appName)/influx.env" as NSString).expandingTildeInPath
+let configDir: String = {
+	let raw = ProcessInfo.processInfo.environment["CALLVAULT_CONFIG_DIR"] ?? "~/.config/\(appName)"
+	return (raw as NSString).expandingTildeInPath
+}()
+let configEnvPath = (configDir as NSString).appendingPathComponent("config.env")
+let influxEnvPath = (configDir as NSString).appendingPathComponent("influx.env")
 
 func columnText(_ stmt: OpaquePointer?, _ index: Int32) -> String {
 	if let ptr = sqlite3_column_text(stmt, index) {
@@ -90,34 +95,98 @@ func parseTime(_ str: String) -> Double? {
 	return nil
 }
 
+func loadEnvFile(at path: String) -> [String: String] {
+	guard let contents = try? String(contentsOfFile: path, encoding: .utf8) else {
+		return [:]
+	}
+	var values: [String: String] = [:]
+	for rawLine in contents.components(separatedBy: .newlines) {
+		let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+		if line.isEmpty || line.hasPrefix("#") { continue }
+		if let eqIdx = line.firstIndex(of: "=") {
+			let key = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces)
+			var val = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+			if val.count >= 2 && ((val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'"))) {
+				val = String(val.dropFirst().dropLast())
+			}
+			values[key] = val
+		}
+	}
+	return values
+}
+
+func saveConfigEnv(_ values: [String: String]) throws {
+	try FileManager.default.createDirectory(atPath: configDir, withIntermediateDirectories: true, attributes: nil)
+	let lines = values.keys.sorted().map { "\($0)=\(values[$0] ?? "")" }
+	let body = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
+	try body.write(toFile: configEnvPath, atomically: true, encoding: .utf8)
+}
+
 func resolveDefaultBackupDir() -> String? {
 	if let env = ProcessInfo.processInfo.environment["CALLVAULT_BACKUP_DIR"], !env.isEmpty {
 		return (env as NSString).expandingTildeInPath
 	}
-	let cloudStorage = ("~/Library/CloudStorage" as NSString).expandingTildeInPath
-	if let items = try? FileManager.default.contentsOfDirectory(atPath: cloudStorage) {
-		for item in items where item.hasPrefix("GoogleDrive-") && !item.contains("(") {
-			let myDrive = ((cloudStorage as NSString).appendingPathComponent(item) as NSString).appendingPathComponent("My Drive")
-			if FileManager.default.fileExists(atPath: myDrive) {
-				return (myDrive as NSString).appendingPathComponent(appName)
-			}
-		}
-		for item in items where item.hasPrefix("GoogleDrive-") {
-			let myDrive = ((cloudStorage as NSString).appendingPathComponent(item) as NSString).appendingPathComponent("My Drive")
-			if FileManager.default.fileExists(atPath: myDrive) {
-				return (myDrive as NSString).appendingPathComponent(appName)
-			}
-		}
-	}
-	let classic = ("~/Google Drive/My Drive" as NSString).expandingTildeInPath
-	if FileManager.default.fileExists(atPath: classic) {
-		return (classic as NSString).appendingPathComponent(appName)
-	}
-	let classic2 = ("~/Google Drive" as NSString).expandingTildeInPath
-	if FileManager.default.fileExists(atPath: classic2) {
-		return (classic2 as NSString).appendingPathComponent(appName)
+	let cfg = loadEnvFile(at: configEnvPath)
+	if let configured = cfg["CALLVAULT_BACKUP_DIR"], !configured.isEmpty {
+		return (configured as NSString).expandingTildeInPath
 	}
 	return nil
+}
+
+func handleConfig(args: [String]) {
+	if args.count <= 2 {
+		let envVal = ProcessInfo.processInfo.environment["CALLVAULT_BACKUP_DIR"]
+		let cfg = loadEnvFile(at: configEnvPath)
+		let fileVal = cfg["CALLVAULT_BACKUP_DIR"]
+		print("Config file: \(configEnvPath)")
+		if let envVal = envVal, !envVal.isEmpty {
+			print("backup-dir:  \((envVal as NSString).expandingTildeInPath) (from CALLVAULT_BACKUP_DIR env)")
+		} else if let fileVal = fileVal, !fileVal.isEmpty {
+			print("backup-dir:  \((fileVal as NSString).expandingTildeInPath)")
+		} else {
+			print("backup-dir:  (not set)")
+		}
+		return
+	}
+
+	let key = args[2]
+	guard key == "backup-dir" else {
+		fputs("Unknown config key: '\(key)'. Supported keys: backup-dir\n", stderr)
+		exit(1)
+	}
+
+	if args.count == 3 {
+		if let dir = resolveDefaultBackupDir() {
+			print(dir)
+		} else {
+			print("(not set)")
+		}
+		return
+	}
+
+	var cfg = loadEnvFile(at: configEnvPath)
+	let val = args[3]
+	if val == "--unset" {
+		cfg.removeValue(forKey: "CALLVAULT_BACKUP_DIR")
+		do {
+			try saveConfigEnv(cfg)
+			print("Unset backup-dir in \(configEnvPath)")
+		} catch {
+			fputs("Error writing \(configEnvPath): \(error.localizedDescription)\n", stderr)
+			exit(1)
+		}
+		return
+	}
+
+	let expanded = (val as NSString).expandingTildeInPath
+	cfg["CALLVAULT_BACKUP_DIR"] = expanded
+	do {
+		try saveConfigEnv(cfg)
+		print("Set backup-dir to \(expanded) in \(configEnvPath)")
+	} catch {
+		fputs("Error writing \(configEnvPath): \(error.localizedDescription)\n", stderr)
+		exit(1)
+	}
 }
 
 // MARK: - Database Setup
@@ -1313,19 +1382,9 @@ func clipCall(target: String, startTimeStr: String?, endTimeStr: String?, durati
 // MARK: - Sync & Backup
 
 func emitInfluxHeartbeat(status: Int, totalCalls: Int, transcribedCount: Int, backedUpCount: Int, audioSizeMB: Double, durationSec: Double) -> Bool {
-	guard let contents = try? String(contentsOfFile: influxEnvPath, encoding: .utf8) else {
+	let config = loadEnvFile(at: influxEnvPath)
+	guard !config.isEmpty else {
 		return false
-	}
-
-	var config: [String: String] = [:]
-	for rawLine in contents.components(separatedBy: .newlines) {
-		let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-		if line.isEmpty || line.hasPrefix("#") { continue }
-		if let eqIdx = line.firstIndex(of: "=") {
-			let key = String(line[..<eqIdx]).trimmingCharacters(in: .whitespaces)
-			let val = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
-			config[key] = val
-		}
 	}
 
 	guard let baseURL = config["INFLUX_URL"],
@@ -1495,8 +1554,8 @@ func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 	} else if let defaultBackup = resolveDefaultBackupDir() {
 		targetBackupBase = defaultBackup
 	} else {
-		print("Notice: Google Drive mount not detected and no --backup-dir specified.")
-		print("Transcriptions completed and saved to local SQLite database.")
+		print("Notice: No backup directory configured (transcriptions saved locally).")
+		print("Set one with: callvault config backup-dir <dir>")
 		let elapsed = Date().timeIntervalSince(startClock)
 		_ = emitInfluxHeartbeat(status: 0, totalCalls: records.count, transcribedCount: transcribedCount, backedUpCount: 0, audioSizeMB: 0.0, durationSec: elapsed)
 		print("[\(logDF.string(from: Date()))] Sync finished with warnings (\(String(format: "%.2f", elapsed))s).")
@@ -1671,6 +1730,7 @@ func printUsage() {
 	  callvault search "<query>" [-t|--transcribe]
 	  callvault clip <id> [clip-options]
 	  callvault sync [--backup-dir <dir>] [--force] [--no-wake-notes]
+	  callvault config [backup-dir <dir>|--unset]
 	  callvault transcribe <id|--all> [--lang <code>] [--force]
 	  callvault export <id> [--out <dir|file>]
 	  callvault play <id>
@@ -1681,7 +1741,8 @@ func printUsage() {
 	  read          View full metadata, audio path, and timestamped/diarized transcript
 	  search        FTS5 full-text search with Porter stemming across all calls and transcripts
 	  clip          Cut lossless audio excerpts by timestamps or matching keyword to ~/Downloads
-	  sync          Daily sync: transcribe new calls, backup audio and database snapshot to Google Drive
+	  sync          Daily sync: transcribe new calls, backup audio and database snapshot to backup-dir
+	  config        View or set persistent settings in ~/.config/callvault/config.env
 	  transcribe    Transcribe call recording audio locally via macOS Speech Neural Engine
 	  export        Copy the master recording .m4a audio file to a folder or file path
 	  play          Play the recording audio directly in terminal via native macOS afplay
@@ -1707,7 +1768,7 @@ func printUsage() {
 	  -t, --transcribe Auto-transcribe recording on-the-fly if not already cached
 	  --force          Force re-transcription or re-backup even if already cached
 	  --lang <code>    Language code for speech recognition (e.g. en-US, es; default: en-US)
-	  --backup-dir <d> Custom backup folder (defaults to Google Drive/callvault)
+	  --backup-dir <d> Backup destination folder (overrides config.env / CALLVAULT_BACKUP_DIR)
 	  --no-wake-notes  Skip launching Apple Notes in the background before syncing
 	  --out <path>     Output folder or filepath for export (default: current directory)
 	  --help, -h       Show this help message
@@ -1842,6 +1903,9 @@ func main() {
 			i += 1
 		}
 		syncCalls(backupDir: backupDir, force: force, wakeNotes: wakeNotes)
+
+	case "config":
+		handleConfig(args: args)
 
 	case "transcribe":
 		guard args.count >= 3 else {
