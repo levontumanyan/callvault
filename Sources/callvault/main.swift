@@ -145,6 +145,7 @@ func getNotesDB() -> OpaquePointer? {
 	if sqlite3_open_v2(notesDBPath, &db, SQLITE_OPEN_READONLY, nil) != SQLITE_OK {
 		let errMsg = db != nil ? String(cString: sqlite3_errmsg(db)) : "Unknown error"
 		fputs("Error opening Notes database: \(errMsg)\n", stderr)
+		fputs("Hint: Grant Full Disk Access to your terminal (or the callvault binary for launchd) in System Settings > Privacy & Security > Full Disk Access, then restart it.\n", stderr)
 		return nil
 	}
 	return db
@@ -1342,8 +1343,14 @@ func emitInfluxHeartbeat(status: Int, totalCalls: Int, transcribedCount: Int, ba
 	]
 	guard let url = comps.url else { return false }
 
+	let rawHost = config["INFLUX_HOST"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+	let hostTag = (rawHost?.isEmpty == false ? rawHost! : ProcessInfo.processInfo.hostName)
+		.replacingOccurrences(of: " ", with: "_")
+		.replacingOccurrences(of: ",", with: "_")
+		.replacingOccurrences(of: "=", with: "_")
+
 	let payload = String(
-		format: "client_sync,host=macbook,task=\(appName) status=%di,duration_sec=%.2f,total_calls=%di,transcribed_count=%di,backed_up_count=%di,audio_size_mb=%.2f",
+		format: "client_sync,host=\(hostTag),task=\(appName) status=%di,duration_sec=%.2f,total_calls=%di,transcribed_count=%di,backed_up_count=%di,audio_size_mb=%.2f",
 		status, durationSec, totalCalls, transcribedCount, backedUpCount, audioSizeMB
 	)
 
@@ -1353,7 +1360,6 @@ func emitInfluxHeartbeat(status: Int, totalCalls: Int, transcribedCount: Int, ba
 	request.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
 	request.httpBody = payload.data(using: .utf8)
 
-	// Retry up to 3 times to handle brief Tailscale/Wi-Fi reconnects on wake
 	for attempt in 1...3 {
 		let sem = DispatchSemaphore(value: 0)
 		var ok = false
@@ -1540,21 +1546,24 @@ func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 	let audioSizeMB = Double(totalAudioBytes) / (1024.0 * 1024.0)
 	let elapsed = Date().timeIntervalSince(startClock)
 	let overallStatus = (records.count > 0 && snapshotSuccess) ? 1 : 0
-	let telemetrySent = emitInfluxHeartbeat(
+	let hasInfluxConfig = FileManager.default.fileExists(atPath: influxEnvPath)
+	let telemetrySent = hasInfluxConfig ? emitInfluxHeartbeat(
 		status: overallStatus,
 		totalCalls: records.count,
 		transcribedCount: transcribedCount,
 		backedUpCount: backedUpCount,
 		audioSizeMB: audioSizeMB,
 		durationSec: elapsed
-	)
+	) : false
 
 	print("")
 	print("Summary:")
 	print("  - Transcribed:       \(transcribedCount) new call(s)")
 	print("  - Audio backed up:   \(backedUpCount) new audio file(s) -> \(audioDir)")
 	print("  - Database snapshot: \(snapshotSuccess ? "Updated -> \(destDBPath)" : "Failed")")
-	print("  - Telemetry:         \(telemetrySent ? "Sent to InfluxDB" : "Skipped or unreachable")")
+	if hasInfluxConfig {
+		print("  - Telemetry:         \(telemetrySent ? "Sent to InfluxDB" : "Failed (unreachable)")")
+	}
 	print("[\(logDF.string(from: Date()))] Sync complete (\(String(format: "%.2f", elapsed))s).")
 }
 

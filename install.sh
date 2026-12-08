@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${HOME}/.local/bin"
-INSTALL_LAUNCHD=1
+INSTALL_LAUNCHD=0
 HOUR=23
 MINUTE=0
 BACKUP_DIR=""
@@ -21,9 +21,9 @@ Usage:
 
 Options:
   --prefix <dir>       Install directory for callvault binary (default: ~/.local/bin)
-  --no-launchd         Install binary only; skip nightly LaunchAgent setup
-  --hour <0-23>        Hour for nightly sync in 24h local time (default: 23)
-  --minute <0-59>      Minute for nightly sync (default: 0)
+  --launchd            Also install the nightly launchd sync LaunchAgent
+  --hour <0-23>        Hour for nightly sync in 24h local time (default: 23, with --launchd)
+  --minute <0-59>      Minute for nightly sync (default: 0, with --launchd)
   --backup-dir <dir>   Custom backup destination (default: auto-detect Google Drive)
   --sign <identity>    Code-sign binary with Keychain identity (default: "CallVault Local")
   --create-cert        Create and trust a local self-signed Code Signing cert if missing
@@ -33,9 +33,9 @@ Options:
 
 Examples:
   ./install.sh
-  ./install.sh --create-cert
-  ./install.sh --no-launchd
-  ./install.sh --prefix /usr/local/bin --hour 22 --minute 30
+  ./install.sh --launchd
+  ./install.sh --launchd --create-cert
+  ./install.sh --prefix /usr/local/bin --launchd --hour 22 --minute 30
   ./install.sh --uninstall
 EOF
 }
@@ -45,6 +45,10 @@ while [[ $# -gt 0 ]]; do
 		--prefix)
 			PREFIX="${2:?--prefix requires a directory}"
 			shift 2
+			;;
+		--launchd)
+			INSTALL_LAUNCHD=1
+			shift
 			;;
 		--no-launchd)
 			INSTALL_LAUNCHD=0
@@ -158,6 +162,15 @@ if [[ "${SIGN_BINARY}" -eq 1 ]]; then
 fi
 
 echo "Installed binary to ${BIN_DEST}"
+
+case ":${PATH}:" in
+	*":${PREFIX}:"*) ;;
+	*)
+		echo ""
+		echo "Note: ${PREFIX} is not in your PATH. Add it to your shell profile (~/.zshrc):"
+		echo "  export PATH=\"${PREFIX}:\$PATH\""
+		;;
+esac
 
 if [[ "${INSTALL_LAUNCHD}" -eq 1 ]]; then
 	LAUNCHD_ARGS=(--bin "${BIN_DEST}" --hour "${HOUR}" --minute "${MINUTE}")
