@@ -4,23 +4,7 @@ Make your **iPhone Phone-app call recordings** searchable, diarized, clippable, 
 
 iOS 18+ saves phone call recordings directly into Apple Notes (`Call Recordings`) and syncs them to your Mac via iCloud, but gives you no full-text search across calls, no CLI/agent access, no lossless excerpt clipping, and no automated off-device backup. `callvault` reads the local Apple Notes database (`NoteStore.sqlite`), transcribes calls on-device with Apple's Speech framework, labels speakers (`You` vs `Remote`) from the dual-track hardware recording, indexes everything in SQLite FTS5, and optionally runs a nightly `launchd` sync.
 
-```text
-$ callvault
-ID    | DATE             | DUR     | AUDIO    | TITLE                            | TRANSCRIPT PREVIEW
-----------------------------------------------------------------------------------------------------
-622   | 2026-12-05 14:22 | 04:18   | 2.1 MB   | Insurance Claim Follow-up        | Hi, I'm calling to check on...
-619   | 2026-12-03 10:05 | 01:42   | 860 KB   | Dentist Appointment              | Let's move you to Tuesday at...
-
-$ callvault read 622 -t
-# Call Recording [622]
-Title:      Insurance Claim Follow-up
-Date:       2026-12-05 14:22
-Duration:   04:18
-
-## Transcript
-[00:02] (Remote) Thanks for calling, how can I help you today?
-[00:06] (You) Hi, I'm calling to check on claim number 48219.
-```
+![callvault terminal demo](assets/demo.gif)
 
 # Quick Start
 

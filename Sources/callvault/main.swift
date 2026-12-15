@@ -42,6 +42,7 @@ enum DateFilter {
 // MARK: - Paths & Helpers
 
 let appName = "callvault"
+let appVersion = "0.1.2"
 let notesBaseDir: String = {
 	let raw = ProcessInfo.processInfo.environment["CALLVAULT_NOTES_DIR"] ?? "~/Library/Group Containers/group.com.apple.notes"
 	return (raw as NSString).expandingTildeInPath
@@ -1771,15 +1772,16 @@ func printUsage() {
 	  --backup-dir <d> Backup destination folder (overrides config.env / CALLVAULT_BACKUP_DIR)
 	  --no-wake-notes  Skip launching Apple Notes in the background before syncing
 	  --out <path>     Output folder or filepath for export (default: current directory)
+	  --version, -v    Show version information
 	  --help, -h       Show this help message
 
 	Examples:
 	  callvault
 	  callvault list --today
 	  callvault read 622 -t
-	  callvault search "not allow"
-	  callvault clip 622 --start 00:00 --end 00:22
-	  callvault clip 622 --match "allow" --pad 8
+	  callvault search "policy number"
+	  callvault clip 622 --start 01:15 --end 02:30
+	  callvault clip 622 --match "disclaimer" --pad 8
 	  callvault sync
 	  callvault play 622
 	"""
@@ -1787,15 +1789,22 @@ func printUsage() {
 }
 
 func main() {
-	ensureLocalDatabase()
 	let args = CommandLine.arguments
 
-	if args.count <= 1 || args.contains("--help") || args.contains("-h") {
-		if args.count <= 1 {
-			listCalls(limit: 10, includeAll: false, dateFilter: .none, jsonOutput: false)
-			return
-		}
+	if args.contains("--help") || args.contains("-h") {
 		printUsage()
+		return
+	}
+
+	if args.contains("--version") || args.contains("-v") {
+		print("\(appName) \(appVersion)")
+		return
+	}
+
+	ensureLocalDatabase()
+
+	if args.count <= 1 {
+		listCalls(limit: 10, includeAll: false, dateFilter: .none, jsonOutput: false)
 		return
 	}
 

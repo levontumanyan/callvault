@@ -218,4 +218,9 @@ test "$(CALLVAULT_BACKUP_DIR="$TMP_DIR/override" "$BIN" config backup-dir)" = "$
 test "$("$BIN" config backup-dir)" = "(not set)"
 echo "PASS: config backup-dir persistence, env override, and unset"
 
+# Version flag
+test "$("$BIN" --version)" = "$("$BIN" -v)"
+"$BIN" --version | grep -Eq '^callvault [0-9]+\.[0-9]+\.[0-9]+$'
+echo "PASS: --version / -v output"
+
 echo "ALL TESTS PASSED"
