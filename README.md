@@ -59,6 +59,7 @@ cp .build/release/callvault ~/.local/bin/callvault
 # Features
 
 - **Direct Apple Notes Integration**: Reads iPhone call recordings synced to `~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite` and resolves their `.m4a` / `.MOV` media files on disk.
+- **Synced-Folder Source**: When Apple Notes isn't available, indexes `.m4a` / `.wav` / `.mp3` recordings from a configured folder (e.g. a Google Drive synced folder), pairing same-named `.MOV` files for dual-track speaker labels.
 - **On-Device Transcription**: Transcribes recordings locally using macOS `Speech` (`SFSpeechRecognizer`) with Neural Engine recognition and multi-language support (`--lang`).
 - **Dual-Track Speaker Diarization**: Uses the two-channel `.MOV` recording captured by iOS (Track 0 = local microphone, Track 1 = remote telephony) to label segments as `(You)` vs `(Remote)`.
 - **FTS5 Full-Text Search**: Porter-stemmed SQLite FTS5 search (`~/.local/share/callvault/transcripts.sqlite`) across all transcripts and timestamped segments.
@@ -99,6 +100,9 @@ callvault transcribe --all
 # Configure a persistent backup directory (local or cloud-synced folder)
 callvault config backup-dir ~/Backups/callvault
 callvault config
+
+# Configure a synced-folder recording source (used when Notes is unavailable)
+callvault config source-dir ~/Library/CloudStorage/GoogleDrive-<you>/My Drive/call_recordings
 
 # Transcribe new calls and back up audio + SQLite snapshot
 callvault sync
@@ -150,7 +154,7 @@ Grant permissions under **System Settings > Privacy & Security** to the **termin
 - **Source (read-only)**: `~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite`
 - **Local transcript cache & FTS5 index**: `~/.local/share/callvault/transcripts.sqlite` (override with `CALLVAULT_DATA_DIR`)
 - **Nightly sync log**: `~/.local/share/callvault/sync.log`
-- **Config file**: `~/.config/callvault/config.env` (set via `callvault config backup-dir <dir>`)
+- **Config file**: `~/.config/callvault/config.env` (set via `callvault config backup-dir <dir>` or `callvault config source-dir <dir>`)
 - **Backup destination**: Configured via `callvault config backup-dir <dir>` (any local or cloud-synced folder), `CALLVAULT_BACKUP_DIR`, or `--backup-dir` (highest priority). If unset, `callvault sync` transcribes locally without backing up.
 
 ## Optional InfluxDB Telemetry
