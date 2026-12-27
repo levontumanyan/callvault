@@ -65,7 +65,7 @@ cp .build/release/callvault ~/.local/bin/callvault
 - **Dual-Track Speaker Diarization**: Uses the two-channel `.MOV` recording captured by iOS (Track 0 = local microphone, Track 1 = remote telephony) to label segments as `(You)` vs `(Remote)`.
 - **FTS5 Full-Text Search**: Porter-stemmed SQLite FTS5 search (`~/.local/share/callvault/transcripts.sqlite`) across all transcripts and timestamped segments.
 - **Lossless Audio Clipping**: Extract `.m4a` excerpts by timestamp (`--start` / `--end` / `--duration`) or around a spoken keyword (`--match "<word>" --pad <sec>`), using `ffmpeg` stream copy when installed or `AVAssetExportSession` passthrough.
-- **Nightly Sync & Backup (`launchd`)**: `sync` wakes Apple Notes silently for iCloud sync, transcribes new calls, and optionally copies `.m4a` archives + a consistent SQLite snapshot to any configured local or cloud drive folder.
+- **Nightly Sync & Backup (`launchd`)**: `sync` wakes Apple Notes silently for iCloud sync, transcribes new calls, and optionally copies `.m4a` + paired `.MOV` files and a consistent SQLite snapshot to any configured local or cloud drive folder.
 - **Zero Third-Party Dependencies**: Pure Swift using only Apple system frameworks (`Foundation`, `AppKit`, `SQLite3`, `Speech`, `AVFoundation`).
 
 # Usage Examples

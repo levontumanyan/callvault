@@ -1921,6 +1921,66 @@ func terminateAppleNotesIfLaunched(_ didLaunch: Bool) {
 	}
 }
 
+// Copy each recording's audio plus its paired .MOV into the backup folder.
+// Idempotent: existing destinations are left alone, and sources that already
+// live under the backup dir (e.g. backup-dir == source-dir) are never copied.
+// NOTE for reviewers: this backs up the dual-track .MOV alongside the .m4a —
+// the .MOV cannot be exported from iOS, so this is the only automated route
+// for the raw two-channel capture to leave the Notes container.
+public func backupRecordMedia(records: [CallRecord], backupDir: String, audioDir: String) -> (copied: Int, audioBytes: Int64) {
+	let df = DateFormatter()
+	df.dateFormat = "yyyy-MM-dd_HHmm"
+	let recordsPerNote = Dictionary(grouping: records, by: { $0.noteId }).mapValues { $0.count }
+	let backupPrefix = backupDir.hasSuffix("/") ? backupDir : backupDir + "/"
+	var copied = 0
+	var audioBytes: Int64 = 0
+
+	for r in records {
+		guard let src = r.localAudioPath, FileManager.default.fileExists(atPath: src) else { continue }
+		if src.hasPrefix(backupPrefix) { continue }
+		if let attrs = try? FileManager.default.attributesOfItem(atPath: src),
+		   let sz = attrs[.size] as? Int64 {
+			audioBytes += sz
+		}
+		let dateStr = df.string(from: r.createdAt)
+		let safeTitle = r.title.replacingOccurrences(of: " ", with: "_").components(separatedBy: CharacterSet.alphanumerics.inverted.subtracting(CharacterSet(charactersIn: "_-"))).joined()
+		let isMulti = (recordsPerNote[r.noteId] ?? 1) > 1
+		let legacyFilename = "\(dateStr)_\(safeTitle)_\(r.noteId).m4a"
+		let legacyPath = (audioDir as NSString).appendingPathComponent(legacyFilename)
+		// Keep the source's real extension (a lone .MOV record must not be
+		// renamed to .m4a in the backup); for Notes .m4a files this is
+		// identical to the legacy naming.
+		let srcExt = (src as NSString).pathExtension
+		let destFilename = isMulti ? "\(dateStr)_\(safeTitle)_\(r.noteId)_\(r.id).\(srcExt)" : "\(dateStr)_\(safeTitle)_\(r.noteId).\(srcExt)"
+		let destPath = (audioDir as NSString).appendingPathComponent(destFilename)
+
+		func copyOnce(_ from: String, _ to: String) {
+			guard !FileManager.default.fileExists(atPath: to) else { return }
+			do {
+				try FileManager.default.copyItem(atPath: from, toPath: to)
+				copied += 1
+			} catch {
+				fputs("Error copying \(from) to \(to): \(error.localizedDescription)\n", stderr)
+			}
+		}
+
+		if !FileManager.default.fileExists(atPath: destPath) && (isMulti || !FileManager.default.fileExists(atPath: legacyPath)) {
+			copyOnce(src, destPath)
+		}
+
+		// The paired .MOV goes alongside; a lone .MOV record already copied
+		// itself above, so skip the second copy.
+		if let mov = r.localMovPath, mov != src,
+		   !mov.hasPrefix(backupPrefix),
+		   FileManager.default.fileExists(atPath: mov) {
+			let movBase = (destFilename as NSString).deletingPathExtension
+			let movDest = (audioDir as NSString).appendingPathComponent(movBase + ".MOV")
+			copyOnce(mov, movDest)
+		}
+	}
+	return (copied, audioBytes)
+}
+
 func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 	let startClock = Date()
 	let logDF = DateFormatter()
@@ -1979,35 +2039,9 @@ func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 	let audioDir = (targetBackupBase as NSString).appendingPathComponent("audio")
 	try? FileManager.default.createDirectory(atPath: audioDir, withIntermediateDirectories: true, attributes: nil)
 
-	var backedUpCount = 0
-	var totalAudioBytes: Int64 = 0
-	let df = DateFormatter()
-	df.dateFormat = "yyyy-MM-dd_HHmm"
-
-	let recordsPerNote = Dictionary(grouping: records, by: { $0.noteId }).mapValues { $0.count }
-	for r in records {
-		guard let src = r.localAudioPath, FileManager.default.fileExists(atPath: src) else { continue }
-		if let attrs = try? FileManager.default.attributesOfItem(atPath: src),
-		   let sz = attrs[.size] as? Int64 {
-			totalAudioBytes += sz
-		}
-		let dateStr = df.string(from: r.createdAt)
-		let safeTitle = r.title.replacingOccurrences(of: " ", with: "_").components(separatedBy: CharacterSet.alphanumerics.inverted.subtracting(CharacterSet(charactersIn: "_-"))).joined()
-		let isMulti = (recordsPerNote[r.noteId] ?? 1) > 1
-		let legacyFilename = "\(dateStr)_\(safeTitle)_\(r.noteId).m4a"
-		let legacyPath = (audioDir as NSString).appendingPathComponent(legacyFilename)
-		let destFilename = isMulti ? "\(dateStr)_\(safeTitle)_\(r.noteId)_\(r.id).m4a" : legacyFilename
-		let destPath = (audioDir as NSString).appendingPathComponent(destFilename)
-
-		if !FileManager.default.fileExists(atPath: destPath) && (isMulti || !FileManager.default.fileExists(atPath: legacyPath)) {
-			do {
-				try FileManager.default.copyItem(atPath: src, toPath: destPath)
-				backedUpCount += 1
-			} catch {
-				fputs("Error copying \(src) to \(destPath): \(error.localizedDescription)\n", stderr)
-			}
-		}
-	}
+	let backupResult = backupRecordMedia(records: records, backupDir: targetBackupBase, audioDir: audioDir)
+	let backedUpCount = backupResult.copied
+	let totalAudioBytes = backupResult.audioBytes
 
 	let destDBPath = (targetBackupBase as NSString).appendingPathComponent("transcripts.sqlite")
 	var snapshotSuccess = false
@@ -2032,7 +2066,7 @@ func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 	print("")
 	print("Summary:")
 	print("  - Transcribed:       \(transcribedCount) new call(s)")
-	print("  - Audio backed up:   \(backedUpCount) new audio file(s) -> \(audioDir)")
+	print("  - Media backed up:   \(backedUpCount) new file(s) (.m4a + .MOV) -> \(audioDir)")
 	print("  - Database snapshot: \(snapshotSuccess ? "Updated -> \(destDBPath)" : "Failed")")
 	if hasInfluxConfig {
 		print("  - Telemetry:         \(telemetrySent ? "Sent to InfluxDB" : "Failed (unreachable)")")
