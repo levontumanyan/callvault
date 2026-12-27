@@ -2,7 +2,7 @@
 
 Make your **iPhone Phone-app call recordings** searchable, diarized, clippable, and automatically backed up from the macOS terminal — 100% locally, with zero third-party dependencies.
 
-iOS 18+ saves phone call recordings directly into Apple Notes (`Call Recordings`) and syncs them to your Mac via iCloud, but gives you no full-text search across calls, no CLI/agent access, no lossless excerpt clipping, and no automated off-device backup. `callvault` reads the local Apple Notes database (`NoteStore.sqlite`), transcribes calls on-device with Apple's Speech framework, labels speakers (`You` vs `Remote`) from the dual-track hardware recording, indexes everything in SQLite FTS5, and optionally runs a nightly `launchd` sync.
+iOS 18+ saves phone call recordings directly into Apple Notes (`Call Recordings`) and syncs them to your Mac via iCloud, but gives you no full-text search across calls, no CLI/agent access, no lossless excerpt clipping, and no automated off-device backup. `callvault` reads the local Apple Notes database (`NoteStore.sqlite`) — or a Google Drive / synced folder — transcribes calls on-device with Apple's Speech framework or a local `mlx-whisper` backend, labels speakers (`You` vs `Remote`) from the dual-track hardware recording, indexes everything in SQLite FTS5, and optionally runs a nightly `launchd` sync.
 
 ![callvault terminal demo](assets/demo.gif)
 
@@ -61,6 +61,7 @@ cp .build/release/callvault ~/.local/bin/callvault
 - **Direct Apple Notes Integration**: Reads iPhone call recordings synced to `~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite` and resolves their `.m4a` / `.MOV` media files on disk.
 - **Synced-Folder Source**: When Apple Notes isn't available, indexes `.m4a` / `.wav` / `.mp3` recordings from a configured folder (e.g. a Google Drive synced folder), pairing same-named `.MOV` files for dual-track speaker labels.
 - **On-Device Transcription**: Transcribes recordings locally using macOS `Speech` (`SFSpeechRecognizer`) with Neural Engine recognition and multi-language support (`--lang`).
+- **Local Whisper Engine**: `--engine mlx-whisper` runs `mlx_whisper` fully on-device — no server fallback, auto language detection, ideal for languages without an Apple on-device model (e.g. Russian).
 - **Dual-Track Speaker Diarization**: Uses the two-channel `.MOV` recording captured by iOS (Track 0 = local microphone, Track 1 = remote telephony) to label segments as `(You)` vs `(Remote)`.
 - **FTS5 Full-Text Search**: Porter-stemmed SQLite FTS5 search (`~/.local/share/callvault/transcripts.sqlite`) across all transcripts and timestamped segments.
 - **Lossless Audio Clipping**: Extract `.m4a` excerpts by timestamp (`--start` / `--end` / `--duration`) or around a spoken keyword (`--match "<word>" --pad <sec>`), using `ffmpeg` stream copy when installed or `AVAssetExportSession` passthrough.
@@ -97,6 +98,10 @@ callvault open 622
 callvault transcribe 622 --lang en-US
 callvault transcribe --all
 
+# Transcribe with the local mlx-whisper engine (language auto-detected)
+callvault transcribe 622 --engine mlx-whisper --lang ru
+callvault transcribe --all --engine mlx-whisper
+
 # Configure a persistent backup directory (local or cloud-synced folder)
 callvault config backup-dir ~/Backups/callvault
 callvault config
@@ -104,10 +109,25 @@ callvault config
 # Configure a synced-folder recording source (used when Notes is unavailable)
 callvault config source-dir ~/Library/CloudStorage/GoogleDrive-<you>/My Drive/call_recordings
 
+# Choose the recording source and transcription engine
+callvault config source folder     # auto | notes | folder
+callvault config engine mlx-whisper
+callvault config lang ru
+
 # Transcribe new calls and back up audio + SQLite snapshot
 callvault sync
 callvault sync --backup-dir ~/Backups/callvault
 ```
+
+## Local Whisper Engine (`mlx-whisper`)
+
+`--engine mlx-whisper` (or `config engine mlx-whisper`) requires the `mlx_whisper` binary on `PATH` or in `~/.local/bin`:
+
+```sh
+uv tool install mlx-whisper   # or: pipx install mlx-whisper
+```
+
+The first run downloads the model (~1.5 GB, `mlx-community/whisper-large-v3-turbo` by default) from Hugging Face; transcription itself runs fully on-device with no server fallback. Override with `CALLVAULT_MLX_WHISPER_BIN` and `CALLVAULT_WHISPER_MODEL`.
 
 # Automated Nightly Sync (`launchd`)
 
@@ -154,7 +174,7 @@ Grant permissions under **System Settings > Privacy & Security** to the **termin
 - **Source (read-only)**: `~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite`
 - **Local transcript cache & FTS5 index**: `~/.local/share/callvault/transcripts.sqlite` (override with `CALLVAULT_DATA_DIR`)
 - **Nightly sync log**: `~/.local/share/callvault/sync.log`
-- **Config file**: `~/.config/callvault/config.env` (set via `callvault config backup-dir <dir>` or `callvault config source-dir <dir>`)
+- **Config file**: `~/.config/callvault/config.env` (keys: `backup-dir`, `source-dir`, `source`, `engine`, `lang` — set via `callvault config <key> <value>`)
 - **Backup destination**: Configured via `callvault config backup-dir <dir>` (any local or cloud-synced folder), `CALLVAULT_BACKUP_DIR`, or `--backup-dir` (highest priority). If unset, `callvault sync` transcribes locally without backing up.
 
 ## Optional InfluxDB Telemetry
