@@ -3,6 +3,7 @@ import AppKit
 import SQLite3
 import Speech
 import AVFoundation
+import CryptoKit
 
 // ============================================================================
 // callvault: CLI to list, inspect, transcribe, search, clip, and backup
@@ -37,6 +38,12 @@ enum DateFilter {
 	case today
 	case yesterday
 	case sinceDays(Int)
+}
+
+public enum SourceMode: String {
+	case auto
+	case notes
+	case folder
 }
 
 // MARK: - Paths & Helpers
@@ -134,6 +141,36 @@ func resolveDefaultBackupDir() -> String? {
 	return nil
 }
 
+func resolveDefaultSourceDir() -> String? {
+	resolveDefaultSourceDir(env: ProcessInfo.processInfo.environment, configPath: configEnvPath)
+}
+
+public func resolveDefaultSourceDir(env: [String: String], configPath: String) -> String? {
+	if let raw = env["CALLVAULT_SOURCE_DIR"], !raw.isEmpty {
+		return (raw as NSString).expandingTildeInPath
+	}
+	let cfg = loadEnvFile(at: configPath)
+	if let configured = cfg["CALLVAULT_SOURCE_DIR"], !configured.isEmpty {
+		return (configured as NSString).expandingTildeInPath
+	}
+	return nil
+}
+
+func resolveSourceMode() -> SourceMode {
+	resolveSourceMode(env: ProcessInfo.processInfo.environment, configPath: configEnvPath)
+}
+
+public func resolveSourceMode(env: [String: String], configPath: String) -> SourceMode {
+	if let raw = env["CALLVAULT_SOURCE"], let mode = SourceMode(rawValue: raw.lowercased()) {
+		return mode
+	}
+	let cfg = loadEnvFile(at: configPath)
+	if let raw = cfg["CALLVAULT_SOURCE"], let mode = SourceMode(rawValue: raw.lowercased()) {
+		return mode
+	}
+	return .auto
+}
+
 func handleConfig(args: [String]) {
 	if args.count <= 2 {
 		let envVal = ProcessInfo.processInfo.environment["CALLVAULT_BACKUP_DIR"]
@@ -147,18 +184,36 @@ func handleConfig(args: [String]) {
 		} else {
 			print("backup-dir:  (not set)")
 		}
+		if let src = resolveDefaultSourceDir() {
+			print("source-dir:  \(src)")
+		} else {
+			print("source-dir:  (not set)")
+		}
+		print("source:      \(resolveSourceMode().rawValue)")
 		return
 	}
 
 	let key = args[2]
-	guard key == "backup-dir" else {
-		fputs("Unknown config key: '\(key)'. Supported keys: backup-dir\n", stderr)
+	let envKeys = [
+		"backup-dir": "CALLVAULT_BACKUP_DIR",
+		"source-dir": "CALLVAULT_SOURCE_DIR",
+		"source": "CALLVAULT_SOURCE"
+	]
+	guard let envKey = envKeys[key] else {
+		fputs("Unknown config key: '\(key)'. Supported keys: backup-dir, source-dir, source\n", stderr)
 		exit(1)
+	}
+	let resolver: () -> String? = {
+		switch key {
+		case "backup-dir": return resolveDefaultBackupDir()
+		case "source-dir": return resolveDefaultSourceDir()
+		default: return resolveSourceMode().rawValue
+		}
 	}
 
 	if args.count == 3 {
-		if let dir = resolveDefaultBackupDir() {
-			print(dir)
+		if let value = resolver() {
+			print(value)
 		} else {
 			print("(not set)")
 		}
@@ -168,10 +223,10 @@ func handleConfig(args: [String]) {
 	var cfg = loadEnvFile(at: configEnvPath)
 	let val = args[3]
 	if val == "--unset" {
-		cfg.removeValue(forKey: "CALLVAULT_BACKUP_DIR")
+		cfg.removeValue(forKey: envKey)
 		do {
 			try saveConfigEnv(cfg)
-			print("Unset backup-dir in \(configEnvPath)")
+			print("Unset \(key) in \(configEnvPath)")
 		} catch {
 			fputs("Error writing \(configEnvPath): \(error.localizedDescription)\n", stderr)
 			exit(1)
@@ -179,11 +234,23 @@ func handleConfig(args: [String]) {
 		return
 	}
 
-	let expanded = (val as NSString).expandingTildeInPath
-	cfg["CALLVAULT_BACKUP_DIR"] = expanded
+	let storedValue: String
+	switch key {
+	case "source":
+		guard let mode = SourceMode(rawValue: val.lowercased()) else {
+			fputs("Error: invalid source '\(val)'. Expected one of: auto, notes, folder.\n", stderr)
+			exit(1)
+		}
+		storedValue = mode.rawValue
+	case "backup-dir", "source-dir":
+		storedValue = (val as NSString).expandingTildeInPath
+	default:
+		storedValue = val
+	}
+	cfg[envKey] = storedValue
 	do {
 		try saveConfigEnv(cfg)
-		print("Set backup-dir to \(expanded) in \(configEnvPath)")
+		print("Set \(key) to \(storedValue) in \(configEnvPath)")
 	} catch {
 		fputs("Error writing \(configEnvPath): \(error.localizedDescription)\n", stderr)
 		exit(1)
@@ -206,13 +273,13 @@ func ensureLocalDatabase() {
 	}
 }
 
-func getNotesDB() -> OpaquePointer? {
-	guard FileManager.default.fileExists(atPath: notesDBPath) else {
-		fputs("Error: Apple Notes database not found at \(notesDBPath)\n", stderr)
+func getNotesDB(path: String = notesDBPath) -> OpaquePointer? {
+	guard FileManager.default.fileExists(atPath: path) else {
+		fputs("Error: Apple Notes database not found at \(path)\n", stderr)
 		return nil
 	}
 	var db: OpaquePointer?
-	if sqlite3_open_v2(notesDBPath, &db, SQLITE_OPEN_READONLY, nil) != SQLITE_OK {
+	if sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) != SQLITE_OK {
 		let errMsg = db != nil ? String(cString: sqlite3_errmsg(db)) : "Unknown error"
 		fputs("Error opening Notes database: \(errMsg)\n", stderr)
 		fputs("Hint: Grant Full Disk Access to your terminal (or the callvault binary for launchd) in System Settings > Privacy & Security > Full Disk Access, then restart it.\n", stderr)
@@ -574,7 +641,61 @@ func detectSpeakerAtTime(movPath: String, time: Double) -> String {
 // MARK: - Query Notes
 
 func fetchCallRecords() -> [CallRecord] {
-	guard let db = getNotesDB() else { return [] }
+	let records = fetchCallRecords(
+		notesDBPath: notesDBPath,
+		sourceDir: resolveDefaultSourceDir(),
+		sourceMode: resolveSourceMode(),
+		transcriptFor: getCachedTranscript)
+	if records.isEmpty
+		&& !FileManager.default.fileExists(atPath: notesDBPath)
+		&& resolveDefaultSourceDir() == nil {
+		fputs("Notice: Apple Notes database not found at \(notesDBPath) and no source folder configured.\n", stderr)
+		fputs("Set a synced folder with: callvault config source-dir <dir>\n", stderr)
+	}
+	return records
+}
+
+public func fetchCallRecords(
+	notesDBPath: String,
+	sourceDir: String?,
+	sourceMode: SourceMode = .auto,
+	transcriptFor: @escaping (Int64, String?) -> String?
+) -> [CallRecord] {
+	fetchCallRecords(
+		notesDBPath: notesDBPath,
+		sourceDir: sourceDir,
+		sourceMode: sourceMode,
+		transcriptFor: transcriptFor,
+		notesFetcher: { fetchNotesRecords(notesDBPath: notesDBPath, transcriptFor: transcriptFor) },
+		folderFetcher: { fetchFolderRecords(dir: $0) { transcriptFor($0, nil) } }
+	)
+}
+
+public func fetchCallRecords(
+	notesDBPath: String,
+	sourceDir: String?,
+	sourceMode: SourceMode,
+	transcriptFor: @escaping (Int64, String?) -> String?,
+	notesFetcher: @escaping () -> [CallRecord],
+	folderFetcher: @escaping (String) -> [CallRecord]
+) -> [CallRecord] {
+	switch sourceMode {
+	case .notes:
+		return notesFetcher()
+	case .folder:
+		guard let src = sourceDir else { return [] }
+		return folderFetcher(src)
+	case .auto:
+		if FileManager.default.fileExists(atPath: notesDBPath) {
+			return notesFetcher()
+		}
+		guard let src = sourceDir else { return [] }
+		return folderFetcher(src)
+	}
+}
+
+func fetchNotesRecords(notesDBPath: String, transcriptFor: (Int64, String?) -> String?) -> [CallRecord] {
+	guard let db = getNotesDB(path: notesDBPath) else { return [] }
 	defer { sqlite3_close(db) }
 
 	let query = """
@@ -657,7 +778,7 @@ func fetchCallRecords() -> [CallRecord] {
 		let audioPath = resolveMediaFile(mediaUUID: mediaUUID, extensionName: ".m4a")
 		let movPath = resolveMediaFile(mediaUUID: movUUID, extensionName: ".MOV")
 		let duration = audioPath != nil ? getAudioDuration(filePath: audioPath!) : nil
-		let transcript = getCachedTranscript(recordId: recordId, mediaUUID: mediaUUID)
+		let transcript = transcriptFor(recordId, mediaUUID)
 
 		records.append(CallRecord(
 			id: recordId,
@@ -676,6 +797,130 @@ func fetchCallRecords() -> [CallRecord] {
 	}
 
 	return records
+}
+
+// MARK: - Synced Folder Source
+
+// Folder files become records keyed by a content fingerprint so re-scans are
+// idempotent: renames never re-import and identical copies collapse to one record.
+let folderAudioExtensions: Set<String> = ["m4a", "wav", "mp3"]
+
+public func isFolderAudioFile(_ name: String) -> Bool {
+	folderAudioExtensions.contains((name as NSString).pathExtension.lowercased())
+}
+
+public func isFolderMovFile(_ name: String) -> Bool {
+	(name as NSString).pathExtension.lowercased() == "mov"
+}
+
+public func folderTitle(forPath: String) -> String {
+	((forPath as NSString).lastPathComponent as NSString).deletingPathExtension
+}
+
+func folderIDFromDigest(_ digest: SHA256.Digest) -> Int64 {
+	var value: UInt32 = 0
+	for byte in digest.prefix(4) {
+		value = (value << 8) | UInt32(byte)
+	}
+	let id = Int64(value & 0x7FFF_FFFF)
+	return id == 0 ? 1 : id
+}
+
+public func folderRecordID(contents: Data) -> Int64 {
+	var hasher = SHA256()
+	hasher.update(data: contents)
+	return folderIDFromDigest(hasher.finalize())
+}
+
+public func folderRecordID(filePath: String) -> Int64? {
+	guard let handle = FileHandle(forReadingAtPath: filePath) else { return nil }
+	defer { try? handle.close() }
+	var hasher = SHA256()
+	do {
+		while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+			hasher.update(data: chunk)
+		}
+	} catch {
+		return nil
+	}
+	return folderIDFromDigest(hasher.finalize())
+}
+
+public func pairMovPath(forAudioPath: String) -> String? {
+	let dir = (forAudioPath as NSString).deletingLastPathComponent
+	let base = ((forAudioPath as NSString).lastPathComponent as NSString).deletingPathExtension
+	// Match case-insensitively but return the on-disk spelling so the path is
+	// exact regardless of filesystem case sensitivity (APFS is case-insensitive
+	// by default).
+	let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+	for name in names where (name as NSString).pathExtension.lowercased() == "mov"
+		&& ((name as NSString).deletingPathExtension).lowercased() == base.lowercased() {
+		return (dir as NSString).appendingPathComponent(name)
+	}
+	return nil
+}
+
+func makeFolderRecord(audioPath: String, movPath: String?, id: Int64, transcriptFor: (Int64) -> String?) -> CallRecord {
+	let attrs = try? FileManager.default.attributesOfItem(atPath: audioPath)
+	let date = (attrs?[.modificationDate] as? Date) ?? (attrs?[.creationDate] as? Date) ?? Date()
+	return CallRecord(
+		id: id,
+		noteId: id,
+		noteUUID: audioPath,
+		title: folderTitle(forPath: audioPath),
+		createdAt: date,
+		modifiedAt: date,
+		mediaUUID: nil,
+		movUUID: nil,
+		localAudioPath: audioPath,
+		localMovPath: movPath,
+		durationSeconds: getAudioDuration(filePath: audioPath),
+		transcript: transcriptFor(id)
+	)
+}
+
+public func fetchFolderRecords(dir: String, transcriptFor: (Int64) -> String?) -> [CallRecord] {
+	guard let enumerator = FileManager.default.enumerator(atPath: dir) else { return [] }
+
+	var audioPaths: [String] = []
+	var movPaths: [String] = []
+	while let rel = enumerator.nextObject() as? String {
+		let components = rel.split(separator: "/").map(String.init)
+		if components.contains(where: { $0.hasPrefix(".") }) { continue }
+		let name = (rel as NSString).lastPathComponent
+		let full = (dir as NSString).appendingPathComponent(rel)
+		var isDir: ObjCBool = false
+		guard FileManager.default.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue else { continue }
+		if isFolderAudioFile(name) {
+			audioPaths.append(full)
+		} else if isFolderMovFile(name) {
+			movPaths.append(full)
+		}
+	}
+
+	var records: [CallRecord] = []
+	var seen = Set<Int64>()
+	var consumedMovs = Set<String>()
+
+	for audio in audioPaths {
+		guard let id = folderRecordID(filePath: audio) else { continue }
+		if seen.contains(id) { continue }
+		seen.insert(id)
+		let mov = pairMovPath(forAudioPath: audio)
+		if let mov { consumedMovs.insert(mov) }
+		records.append(makeFolderRecord(audioPath: audio, movPath: mov, id: id, transcriptFor: transcriptFor))
+	}
+
+	// Lone .MOV files are the raw dual-track capture: make them their own
+	// records and their own diarization source.
+	for mov in movPaths.sorted() where !consumedMovs.contains(mov) {
+		guard let id = folderRecordID(filePath: mov) else { continue }
+		if seen.contains(id) { continue }
+		seen.insert(id)
+		records.append(makeFolderRecord(audioPath: mov, movPath: mov, id: id, transcriptFor: transcriptFor))
+	}
+
+	return records.sorted { $0.createdAt > $1.createdAt }
 }
 
 func findCallRecord(target: String, in records: [CallRecord]) -> CallRecord? {
@@ -903,7 +1148,8 @@ func listCalls(limit: Int?, includeAll: Bool, dateFilter: DateFilter, jsonOutput
 		return
 	}
 
-	print("\(pad("ID", 5)) | \(pad("DATE", 16)) | \(pad("DUR", 7)) | \(pad("AUDIO", 8)) | \(pad("TITLE", 32)) | TRANSCRIPT PREVIEW")
+	let idWidth = max(5, slice.map { String($0.id).count }.max() ?? 5)
+	print("\(pad("ID", idWidth)) | \(pad("DATE", 16)) | \(pad("DUR", 7)) | \(pad("AUDIO", 8)) | \(pad("TITLE", 32)) | TRANSCRIPT PREVIEW")
 	print(String(repeating: "-", count: 100))
 
 	for r in slice {
@@ -916,7 +1162,7 @@ func listCalls(limit: Int?, includeAll: Bool, dateFilter: DateFilter, jsonOutput
 		let trimmedPreview = preview.count > 35 ? String(preview.prefix(32)) + "..." : preview
 		let trimmedTitle = r.title.count > 30 ? String(r.title.prefix(27)) + "..." : r.title
 
-		print("\(pad(String(r.id), 5)) | \(pad(formatDate(r.createdAt), 16)) | \(pad(formatDuration(r.durationSeconds), 7)) | \(pad(formatFileSize(filePath: r.localAudioPath), 8)) | \(pad(trimmedTitle, 32)) | \(trimmedPreview)")
+		print("\(pad(String(r.id), idWidth)) | \(pad(formatDate(r.createdAt), 16)) | \(pad(formatDuration(r.durationSeconds), 7)) | \(pad(formatFileSize(filePath: r.localAudioPath), 8)) | \(pad(trimmedTitle, 32)) | \(trimmedPreview)")
 	}
 }
 
@@ -1309,7 +1555,9 @@ func clipCall(target: String, startTimeStr: String?, endTimeStr: String?, durati
 	let df = DateFormatter()
 	df.dateFormat = "yyyy-MM-dd"
 	let safeTitle = r.title.replacingOccurrences(of: " ", with: "_").components(separatedBy: CharacterSet.alphanumerics.inverted.subtracting(CharacterSet(charactersIn: "_-"))).joined()
-	let defaultFilename = "\(df.string(from: r.createdAt))_\(safeTitle)_\(r.id)_clip_\(formatTime(finalStart).replacingOccurrences(of: ":", with: "m"))s-\(formatTime(finalEnd).replacingOccurrences(of: ":", with: "m"))s.m4a"
+	let srcExt = (src as NSString).pathExtension.lowercased()
+	let clipExt = srcExt.isEmpty ? "m4a" : srcExt
+	let defaultFilename = "\(df.string(from: r.createdAt))_\(safeTitle)_\(r.id)_clip_\(formatTime(finalStart).replacingOccurrences(of: ":", with: "m"))s-\(formatTime(finalEnd).replacingOccurrences(of: ":", with: "m"))s.\(clipExt)"
 
 	let destPath: String
 	if let out = outPath {
@@ -1354,13 +1602,24 @@ func clipCall(target: String, startTimeStr: String?, endTimeStr: String?, durati
 	}
 
 	// Fallback to AVAssetExportSession
+	let destExt = ((destPath as NSString).pathExtension).lowercased()
+	let outputType: AVFileType?
+	switch destExt {
+	case "m4a": outputType = .m4a
+	case "mov": outputType = .mov
+	default: outputType = nil
+	}
+	guard let outputType else {
+		fputs("Error: AVAssetExportSession fallback cannot write '.\(destExt)' clips. Install ffmpeg to clip non-.m4a recordings.\n", stderr)
+		exit(1)
+	}
 	let asset = AVURLAsset(url: URL(fileURLWithPath: src))
 	guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough) else {
 		fputs("Error: Could not initialize AVAssetExportSession.\n", stderr)
 		exit(1)
 	}
 	session.outputURL = URL(fileURLWithPath: destPath)
-	session.outputFileType = .m4a
+	session.outputFileType = outputType
 	let startCM = CMTime(seconds: finalStart, preferredTimescale: 44100)
 	let durCM = CMTime(seconds: finalEnd - finalStart, preferredTimescale: 44100)
 	session.timeRange = CMTimeRange(start: startCM, duration: durCM)
@@ -1518,11 +1777,18 @@ func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 	print("[\(logDF.string(from: startClock))] === Call Recordings Sync & Backup ===")
 	ensureLocalDatabase()
 
-	let didLaunchNotes = wakeNotes ? wakeAppleNotesIfNeeded() : false
+	let sourceMode = resolveSourceMode()
+	// Folder-only setups have no Notes database; launching Notes would serve no purpose.
+	let didLaunchNotes = (wakeNotes && sourceMode != .folder && FileManager.default.fileExists(atPath: notesDBPath)) ? wakeAppleNotesIfNeeded() : false
 	defer { terminateAppleNotesIfLaunched(didLaunchNotes) }
 
 	let records = fetchCallRecords()
-	print("Total recordings in Apple Notes: \(records.count)")
+	let usingFolder = sourceMode == .folder || (sourceMode == .auto && !FileManager.default.fileExists(atPath: notesDBPath))
+	if usingFolder {
+		print("Total recordings in source folder: \(records.count)")
+	} else {
+		print("Total recordings in Apple Notes: \(records.count)")
+	}
 
 	var transcribedCount = 0
 	for r in records {
@@ -1642,7 +1908,8 @@ func exportCall(target: String, outDestination: String?) {
 	let df = DateFormatter()
 	df.dateFormat = "yyyy-MM-dd_HHmm"
 	let safeTitle = r.title.replacingOccurrences(of: " ", with: "_").components(separatedBy: CharacterSet.alphanumerics.inverted.subtracting(CharacterSet(charactersIn: "_-"))).joined()
-	let defaultName = "\(df.string(from: r.createdAt))_\(safeTitle)_\(r.id).m4a"
+	let srcExt = (src as NSString).pathExtension
+	let defaultName = "\(df.string(from: r.createdAt))_\(safeTitle)_\(r.id).\(srcExt.isEmpty ? "m4a" : srcExt)"
 
 	let destPath: String
 	if let out = outDestination {
@@ -1731,7 +1998,7 @@ func printUsage() {
 	  callvault search "<query>" [-t|--transcribe]
 	  callvault clip <id> [clip-options]
 	  callvault sync [--backup-dir <dir>] [--force] [--no-wake-notes]
-	  callvault config [backup-dir <dir>|--unset]
+	  callvault config [backup-dir <dir>|source-dir <dir>|source <auto|notes|folder>|--unset]
 	  callvault transcribe <id|--all> [--lang <code>] [--force]
 	  callvault export <id> [--out <dir|file>]
 	  callvault play <id>
