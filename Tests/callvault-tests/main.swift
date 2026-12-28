@@ -463,6 +463,120 @@ func testLoadEnvFileParsesQuotesAndComments() {
 	check(values["# comment"] == nil, "comments must be skipped")
 }
 
+// MARK: - Whisper language normalization
+
+func testWhisperLangNilAndEmptyAreAutoDetect() {
+	check(whisperLanguageCode(from: nil) == nil, "nil must mean auto-detect")
+	check(whisperLanguageCode(from: "") == nil, "empty must mean auto-detect")
+	check(whisperLanguageCode(from: "  ") == nil, "whitespace must mean auto-detect")
+}
+
+func testWhisperLangRegionSuffixStripped() {
+	checkEqual(whisperLanguageCode(from: "ru-RU"), "ru", "region suffix must be stripped")
+	checkEqual(whisperLanguageCode(from: "en-US"), "en", "region suffix must be stripped")
+	checkEqual(whisperLanguageCode(from: "es-419"), "es", "region suffix must be stripped")
+}
+
+func testWhisperLangAliases() {
+	checkEqual(whisperLanguageCode(from: "Russian"), "ru", "name alias must map")
+	checkEqual(whisperLanguageCode(from: "english"), "en", "name alias must map")
+}
+
+func testWhisperLangPassThrough() {
+	checkEqual(whisperLanguageCode(from: "hy"), "hy", "known short code must pass through")
+	checkEqual(whisperLanguageCode(from: "zz"), "zz", "unknown code must pass through")
+}
+
+// MARK: - mlx_whisper JSON parsing (synthetic fixture, no private content)
+
+let mlxFixtureJSON = """
+{
+  "text": " hello world. how are you?",
+  "language": "ru",
+  "segments": [
+    {"id": 0, "start": 0.0, "end": 1.4, "text": " hello world.", "tokens": [], "temperature": 0.0, "avg_logprob": -0.2, "compression_ratio": 1.0, "no_speech_prob": 0.01},
+    {"id": 1, "start": 1.6, "end": 2.9, "text": " how are you?", "tokens": [], "temperature": 0.0, "avg_logprob": -0.2, "compression_ratio": 1.0, "no_speech_prob": 0.01}
+  ]
+}
+"""
+
+func testParseMLXJSONValid() {
+	guard let parsed = parseMLXWhisperJSON(Data(mlxFixtureJSON.utf8)) else {
+		check(false, "valid JSON must parse")
+		return
+	}
+	checkEqual(parsed.language, "ru", "language must be parsed")
+	checkEqual(parsed.text, " hello world. how are you?", "full text must be parsed")
+	checkEqual(parsed.segments.count, 2, "two segments must be parsed")
+	checkEqual(parsed.segments[0].startTime, 0.0, "segment start must parse")
+	checkEqual(parsed.segments[0].endTime, 1.4, "segment end must parse")
+	checkEqual(parsed.segments[1].text, " how are you?", "segment text must parse")
+	checkEqual(parsed.segments[0].speaker, "", "speaker must be empty before diarization")
+}
+
+func testParseMLXJSONEmptySegmentsStillReturns() {
+	let json = "{\"text\": \" hi\", \"segments\": [], \"language\": \"en\"}"
+	guard let parsed = parseMLXWhisperJSON(Data(json.utf8)) else {
+		check(false, "text with empty segments must parse")
+		return
+	}
+	check(parsed.segments.isEmpty, "segments must be empty")
+	checkEqual(parsed.text, " hi", "text must be kept")
+}
+
+func testParseMLXJSONMissingSegmentsKeyIsNil() {
+	let json = "{\"text\": \" hi\", \"language\": \"en\"}"
+	check(parseMLXWhisperJSON(Data(json.utf8)) == nil, "missing segments key must yield nil")
+}
+
+func testParseMLXJSONMalformedIsNil() {
+	check(parseMLXWhisperJSON(Data("not json at all".utf8)) == nil, "malformed JSON must yield nil")
+}
+
+func testParseMLXJSONEmptyTextIsNil() {
+	let json = "{\"text\": \"   \", \"segments\": [], \"language\": \"en\"}"
+	check(parseMLXWhisperJSON(Data(json.utf8)) == nil, "empty text must yield nil")
+}
+
+func testParseMLXJSONMissingLanguage() {
+	let json = "{\"text\": \" hi\", \"segments\": []}"
+	guard let parsed = parseMLXWhisperJSON(Data(json.utf8)) else {
+		check(false, "missing language must still parse")
+		return
+	}
+	check(parsed.language == nil, "language must be nil")
+}
+
+// MARK: - Engine / language config resolution
+
+func testDefaultEngineIsApple() {
+	checkEqual(resolveDefaultEngine(env: [:], configPath: missingConfig()), "apple", "default engine must be apple")
+}
+
+func testEngineFromEnv() {
+	checkEqual(resolveDefaultEngine(env: ["CALLVAULT_ENGINE": "mlx-whisper"], configPath: missingConfig()), "mlx-whisper", "env engine must resolve")
+}
+
+func testDefaultLanguageIsNil() {
+	check(resolveDefaultLanguage(env: [:], configPath: missingConfig()) == nil, "default language must be nil")
+}
+
+func testLanguageFromEnv() {
+	checkEqual(resolveDefaultLanguage(env: ["CALLVAULT_LANG": "ru"], configPath: missingConfig()), "ru", "env language must resolve")
+}
+
+func testEngineEnvPrecedesConfigFile() {
+	let cfg = (root as NSString).appendingPathComponent("config.env")
+	try! "CALLVAULT_ENGINE=apple\n".write(toFile: cfg, atomically: true, encoding: .utf8)
+	checkEqual(resolveDefaultEngine(env: ["CALLVAULT_ENGINE": "mlx-whisper"], configPath: cfg), "mlx-whisper", "env must override the config file")
+}
+
+func testNormalizeEngineName() {
+	checkEqual(normalizeEngineName("apple"), "apple", "apple engine must normalize")
+	checkEqual(normalizeEngineName("MLX-Whisper"), "mlx-whisper", "engine names must be case-insensitive")
+	check(normalizeEngineName("mlx_whisper") == nil, "unknown engine spelling must be rejected")
+}
+
 // MARK: - Runner
 
 let cases: [(String, () -> Void)] = [
@@ -510,6 +624,22 @@ let cases: [(String, () -> Void)] = [
 	("routing folder mode wins", testRoutingFolderModeWins),
 	("routing folder mode without source dir", testRoutingFolderModeWithoutSourceDir),
 	("routing auto neither", testRoutingAutoNeither),
+	("whisper lang nil and empty are auto-detect", testWhisperLangNilAndEmptyAreAutoDetect),
+	("whisper lang region suffix stripped", testWhisperLangRegionSuffixStripped),
+	("whisper lang aliases", testWhisperLangAliases),
+	("whisper lang pass-through", testWhisperLangPassThrough),
+	("parse mlx json valid", testParseMLXJSONValid),
+	("parse mlx json empty segments still returns", testParseMLXJSONEmptySegmentsStillReturns),
+	("parse mlx json missing segments key is nil", testParseMLXJSONMissingSegmentsKeyIsNil),
+	("parse mlx json malformed is nil", testParseMLXJSONMalformedIsNil),
+	("parse mlx json empty text is nil", testParseMLXJSONEmptyTextIsNil),
+	("parse mlx json missing language", testParseMLXJSONMissingLanguage),
+	("default engine is apple", testDefaultEngineIsApple),
+	("engine from env", testEngineFromEnv),
+	("default language is nil", testDefaultLanguageIsNil),
+	("language from env", testLanguageFromEnv),
+	("engine env precedes config file", testEngineEnvPrecedesConfigFile),
+	("normalize engine name", testNormalizeEngineName),
 ]
 
 var totalFailures = 0

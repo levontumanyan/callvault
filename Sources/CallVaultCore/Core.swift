@@ -4,6 +4,7 @@ import SQLite3
 import Speech
 import AVFoundation
 import CryptoKit
+import Dispatch
 
 // ============================================================================
 // callvault: CLI to list, inspect, transcribe, search, clip, and backup
@@ -171,6 +172,41 @@ public func resolveSourceMode(env: [String: String], configPath: String) -> Sour
 	return .auto
 }
 
+func resolveDefaultEngine() -> String {
+	resolveDefaultEngine(env: ProcessInfo.processInfo.environment, configPath: configEnvPath)
+}
+
+public func resolveDefaultEngine(env: [String: String], configPath: String) -> String {
+	if let raw = env["CALLVAULT_ENGINE"], !raw.isEmpty {
+		return raw
+	}
+	let cfg = loadEnvFile(at: configPath)
+	if let raw = cfg["CALLVAULT_ENGINE"], !raw.isEmpty {
+		return raw
+	}
+	return "apple"
+}
+
+public func normalizeEngineName(_ raw: String) -> String? {
+	let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+	return (value == "apple" || value == "mlx-whisper") ? value : nil
+}
+
+func resolveDefaultLanguage() -> String? {
+	resolveDefaultLanguage(env: ProcessInfo.processInfo.environment, configPath: configEnvPath)
+}
+
+public func resolveDefaultLanguage(env: [String: String], configPath: String) -> String? {
+	if let raw = env["CALLVAULT_LANG"], !raw.isEmpty {
+		return raw
+	}
+	let cfg = loadEnvFile(at: configPath)
+	if let raw = cfg["CALLVAULT_LANG"], !raw.isEmpty {
+		return raw
+	}
+	return nil
+}
+
 func handleConfig(args: [String]) {
 	if args.count <= 2 {
 		let envVal = ProcessInfo.processInfo.environment["CALLVAULT_BACKUP_DIR"]
@@ -190,6 +226,12 @@ func handleConfig(args: [String]) {
 			print("source-dir:  (not set)")
 		}
 		print("source:      \(resolveSourceMode().rawValue)")
+		print("engine:      \(resolveDefaultEngine())")
+		if let lang = resolveDefaultLanguage() {
+			print("lang:        \(lang)")
+		} else {
+			print("lang:        (not set)")
+		}
 		return
 	}
 
@@ -197,17 +239,21 @@ func handleConfig(args: [String]) {
 	let envKeys = [
 		"backup-dir": "CALLVAULT_BACKUP_DIR",
 		"source-dir": "CALLVAULT_SOURCE_DIR",
-		"source": "CALLVAULT_SOURCE"
+		"source": "CALLVAULT_SOURCE",
+		"engine": "CALLVAULT_ENGINE",
+		"lang": "CALLVAULT_LANG"
 	]
 	guard let envKey = envKeys[key] else {
-		fputs("Unknown config key: '\(key)'. Supported keys: backup-dir, source-dir, source\n", stderr)
+		fputs("Unknown config key: '\(key)'. Supported keys: backup-dir, source-dir, source, engine, lang\n", stderr)
 		exit(1)
 	}
 	let resolver: () -> String? = {
 		switch key {
 		case "backup-dir": return resolveDefaultBackupDir()
 		case "source-dir": return resolveDefaultSourceDir()
-		default: return resolveSourceMode().rawValue
+		case "source": return resolveSourceMode().rawValue
+		case "engine": return resolveDefaultEngine()
+		default: return resolveDefaultLanguage()
 		}
 	}
 
@@ -242,6 +288,14 @@ func handleConfig(args: [String]) {
 			exit(1)
 		}
 		storedValue = mode.rawValue
+	case "engine":
+		guard let engine = normalizeEngineName(val) else {
+			fputs("Error: invalid engine '\(val)'. Expected one of: apple, mlx-whisper.\n", stderr)
+			exit(1)
+		}
+		storedValue = engine
+	case "lang":
+		storedValue = val.trimmingCharacters(in: .whitespacesAndNewlines)
 	case "backup-dir", "source-dir":
 		storedValue = (val as NSString).expandingTildeInPath
 	default:
@@ -302,6 +356,7 @@ func getTranscriptDB() -> OpaquePointer? {
 		date_str TEXT,
 		duration REAL,
 		transcript TEXT,
+		language TEXT,
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 	);
 	CREATE TABLE IF NOT EXISTS transcript_segments (
@@ -332,6 +387,9 @@ func getTranscriptDB() -> OpaquePointer? {
 	);
 	"""
 	sqlite3_exec(db, createSQL, nil, nil, nil)
+
+	// Migrate pre-language databases; harmless if the column already exists.
+	sqlite3_exec(db, "ALTER TABLE transcripts ADD COLUMN language TEXT;", nil, nil, nil)
 
 	// One-time backfill of FTS5 if newly created
 	let backfillSQL = """
@@ -437,13 +495,13 @@ func getCachedSegments(recordId: Int64) -> [TranscriptSegment] {
 	return segs
 }
 
-func saveCachedTranscript(recordId: Int64, noteUUID: String, mediaUUID: String, title: String, dateStr: String, duration: Double, transcript: String, segments: [TranscriptSegment] = []) {
+func saveCachedTranscript(recordId: Int64, noteUUID: String, mediaUUID: String, title: String, dateStr: String, duration: Double, transcript: String, segments: [TranscriptSegment] = [], language: String? = nil) {
 	guard let db = getTranscriptDB() else { return }
 	defer { sqlite3_close(db) }
 
 	let sql = """
-	INSERT OR REPLACE INTO transcripts (note_id, note_uuid, media_uuid, title, date_str, duration, transcript, created_at)
-	VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'));
+	INSERT OR REPLACE INTO transcripts (note_id, note_uuid, media_uuid, title, date_str, duration, transcript, language, created_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'));
 	"""
 	var stmt: OpaquePointer?
 	guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
@@ -456,6 +514,11 @@ func saveCachedTranscript(recordId: Int64, noteUUID: String, mediaUUID: String, 
 	sqlite3_bind_text(stmt, 5, (dateStr as NSString).utf8String, -1, nil)
 	sqlite3_bind_double(stmt, 6, duration)
 	sqlite3_bind_text(stmt, 7, (transcript as NSString).utf8String, -1, nil)
+	if let language, !language.isEmpty {
+		sqlite3_bind_text(stmt, 8, (language as NSString).utf8String, -1, nil)
+	} else {
+		sqlite3_bind_null(stmt, 8)
+	}
 	sqlite3_step(stmt)
 
 	// Update FTS5
@@ -951,6 +1014,162 @@ func findCallRecord(target: String, in records: [CallRecord]) -> CallRecord? {
 
 // MARK: - Speech Recognition & Segment Generation
 
+// MARK: mlx-whisper engine
+
+final class StderrBuffer {
+	var data = Data()
+}
+
+public func whisperLanguageCode(from raw: String?) -> String? {
+	guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+		return nil
+	}
+	let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+	let base = trimmed.split(separator: "-").first.map(String.init) ?? trimmed
+	let aliases: [String: String] = [
+		"russian": "ru", "english": "en", "spanish": "es", "french": "fr",
+		"german": "de", "italian": "it", "portuguese": "pt", "japanese": "ja",
+		"korean": "ko", "chinese": "zh", "arabic": "ar", "armenian": "hy",
+		"ukrainian": "uk"
+	]
+	if let mapped = aliases[base] { return mapped }
+	if let mapped = aliases[trimmed] { return mapped }
+	return base
+}
+
+public func parseMLXWhisperJSON(_ data: Data) -> (language: String?, text: String, segments: [TranscriptSegment])? {
+	guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+		  let text = obj["text"] as? String,
+		  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+		  let segsRaw = obj["segments"] as? [[String: Any]] else {
+		return nil
+	}
+	let language = obj["language"] as? String
+	var segments: [TranscriptSegment] = []
+	for s in segsRaw {
+		guard let start = s["start"] as? Double,
+			  let end = s["end"] as? Double,
+			  let text = s["text"] as? String else { continue }
+		segments.append(TranscriptSegment(startTime: start, endTime: end, speaker: "", text: text))
+	}
+	return (language, text, segments)
+}
+
+func resolveMLXWhisperBin() -> String? {
+	if let fromEnv = ProcessInfo.processInfo.environment["CALLVAULT_MLX_WHISPER_BIN"], !fromEnv.isEmpty {
+		return (fromEnv as NSString).expandingTildeInPath
+	}
+	let candidates = [
+		"/usr/local/bin/mlx_whisper",
+		"/opt/homebrew/bin/mlx_whisper",
+		("~/.local/bin/mlx_whisper" as NSString).expandingTildeInPath
+	]
+	for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
+		return c
+	}
+	for dir in (ProcessInfo.processInfo.environment["PATH"] ?? "").components(separatedBy: ":") {
+		let c = (dir as NSString).appendingPathComponent("mlx_whisper")
+		if !dir.isEmpty && FileManager.default.isExecutableFile(atPath: c) {
+			return c
+		}
+	}
+	return nil
+}
+
+func resolveWhisperModel() -> String {
+	ProcessInfo.processInfo.environment["CALLVAULT_WHISPER_MODEL"] ?? "mlx-community/whisper-large-v3-turbo"
+}
+
+func transcribeWithMLXWhisper(filePath: String, movPath: String?, duration: Double?, lang: String?) -> (transcript: String, segments: [TranscriptSegment], language: String?)? {
+	guard let bin = resolveMLXWhisperBin() else {
+		fputs("Error: mlx_whisper binary not found. Install it (e.g. `uv tool install mlx-whisper`) or set CALLVAULT_MLX_WHISPER_BIN.\n", stderr)
+		return nil
+	}
+
+	let tempDir = FileManager.default.temporaryDirectory
+		.appendingPathComponent("callvault-mlx-\(UUID().uuidString)").path
+	try? FileManager.default.createDirectory(atPath: tempDir, withIntermediateDirectories: true)
+	defer { try? FileManager.default.removeItem(atPath: tempDir) }
+
+	var args = [
+		filePath,
+		"--model", resolveWhisperModel(),
+		"--output-dir", tempDir,
+		// Explicit output name: basename-derived names collide on emoji/suffix
+		// variants (observed: two inputs produced one output file).
+		"--output-name", "transcript",
+		"--output-format", "json",
+		"--verbose", "False"
+	]
+	if let lang, !lang.isEmpty {
+		args += ["--language", lang]
+	}
+
+	let proc = Process()
+	proc.executableURL = URL(fileURLWithPath: bin)
+	proc.arguments = args
+	proc.standardInput = FileHandle.nullDevice
+	let errPipe = Pipe()
+	proc.standardError = errPipe
+	do {
+		try proc.run()
+	} catch {
+		fputs("Error launching mlx_whisper: \(error.localizedDescription)\n", stderr)
+		return nil
+	}
+
+	// Drain stderr while the process runs so verbose model-download output
+	// cannot fill the pipe buffer and deadlock waitUntilExit().
+	let errBuffer = StderrBuffer()
+	let errDone = DispatchSemaphore(value: 0)
+	DispatchQueue.global(qos: .userInitiated).async {
+		errBuffer.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+		errDone.signal()
+	}
+	proc.waitUntilExit()
+	errDone.wait()
+
+	let errText = String(data: errBuffer.data, encoding: .utf8) ?? ""
+	guard proc.terminationStatus == 0 else {
+		fputs("mlx_whisper failed: \(errText)\n", stderr)
+		return nil
+	}
+
+	let jsonPath = (tempDir as NSString).appendingPathComponent("transcript.json")
+	guard let data = try? Data(contentsOf: URL(fileURLWithPath: jsonPath)),
+		  let parsed = parseMLXWhisperJSON(data) else {
+		fputs("Error: mlx_whisper produced no usable transcript output.\n", stderr)
+		return nil
+	}
+
+	// Diarize: assign speakers from the dual-track .MOV at segment midpoints,
+	// same rule as the Apple path. Mono recordings keep empty speaker labels.
+	var segments = parsed.segments
+	if let mp = movPath, FileManager.default.fileExists(atPath: mp) {
+		segments = segments.map { s in
+			let spk = detectSpeakerAtTime(movPath: mp, time: (s.startTime + s.endTime) / 2.0)
+			return TranscriptSegment(startTime: s.startTime, endTime: s.endTime, speaker: spk, text: s.text)
+		}
+	}
+
+	return (parsed.text, segments, parsed.language ?? lang)
+}
+
+// Dispatch transcription to the configured engine; defaults to Apple Speech
+// so the existing Notes flow is unchanged. Unknown engine names fail loudly
+// rather than silently falling back to Apple's servers.
+func transcribeWithEngine(engine: String, filePath: String, movPath: String?, duration: Double?, lang: String?) -> (transcript: String, segments: [TranscriptSegment], language: String?)? {
+	guard let normalized = normalizeEngineName(engine) else {
+		fputs("Error: unknown transcription engine '\(engine)'. Expected 'apple' or 'mlx-whisper'.\n", stderr)
+		return nil
+	}
+	if normalized == "mlx-whisper" {
+		return transcribeWithMLXWhisper(filePath: filePath, movPath: movPath, duration: duration, lang: whisperLanguageCode(from: lang))
+	}
+	guard let res = transcribeAudio(filePath: filePath, movPath: movPath, duration: duration, lang: lang) else { return nil }
+	return (res.transcript, res.segments, lang)
+}
+
 func resolveSpeechRecognizer(localeIdentifier: String?) -> SFSpeechRecognizer? {
 	let raw = localeIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 	if raw.isEmpty {
@@ -1177,7 +1396,7 @@ func readCall(target: String, autoTranscribe: Bool, jsonOutput: Bool) {
 		if let audioPath = r.localAudioPath {
 			print("[\(r.id)] Transcribing audio on-the-fly...", terminator: " ")
 			fflush(stdout)
-			if let res = transcribeAudio(filePath: audioPath, movPath: r.localMovPath, duration: r.durationSeconds, lang: nil) {
+			if let res = transcribeWithEngine(engine: resolveDefaultEngine(), filePath: audioPath, movPath: r.localMovPath, duration: r.durationSeconds, lang: resolveDefaultLanguage()) {
 				saveCachedTranscript(
 					recordId: r.id,
 					noteUUID: r.noteUUID,
@@ -1186,7 +1405,8 @@ func readCall(target: String, autoTranscribe: Bool, jsonOutput: Bool) {
 					dateStr: formatDate(r.createdAt),
 					duration: r.durationSeconds ?? 0,
 					transcript: res.transcript,
-					segments: res.segments
+					segments: res.segments,
+					language: res.language
 				)
 				r.transcript = res.transcript
 				print("done.\n")
@@ -1257,7 +1477,11 @@ func readCall(target: String, autoTranscribe: Bool, jsonOutput: Bool) {
 	}
 }
 
-func transcribeCall(target: String, lang: String?, force: Bool) {
+func transcribeCall(target: String, lang: String?, engine: String, force: Bool) {
+	guard let engine = normalizeEngineName(engine) else {
+		fputs("Error: unknown transcription engine '\(engine)'. Expected 'apple' or 'mlx-whisper'.\n", stderr)
+		exit(1)
+	}
 	let records = fetchCallRecords()
 
 	let toProcess: [CallRecord]
@@ -1295,7 +1519,7 @@ func transcribeCall(target: String, lang: String?, force: Bool) {
 		print("[\(r.id)] \"\(r.title)\" (\(formatDuration(r.durationSeconds))) transcribing...", terminator: " ")
 		fflush(stdout)
 
-		if let res = transcribeAudio(filePath: audioPath, movPath: r.localMovPath, duration: r.durationSeconds, lang: lang), !res.transcript.isEmpty {
+		if let res = transcribeWithEngine(engine: engine, filePath: audioPath, movPath: r.localMovPath, duration: r.durationSeconds, lang: lang), !res.transcript.isEmpty {
 			saveCachedTranscript(
 				recordId: r.id,
 				noteUUID: r.noteUUID,
@@ -1304,7 +1528,8 @@ func transcribeCall(target: String, lang: String?, force: Bool) {
 				dateStr: formatDate(r.createdAt),
 				duration: r.durationSeconds ?? 0,
 				transcript: res.transcript,
-				segments: res.segments
+				segments: res.segments,
+				language: res.language
 			)
 			print("done.")
 			print("--------------------------------------------------------------------------------")
@@ -1334,7 +1559,7 @@ func searchCalls(query: String, autoTranscribe: Bool) {
 				if let p = records[i].localAudioPath {
 					print("[\(records[i].id)] Transcribing \"\(records[i].title)\" for search...", terminator: " ")
 					fflush(stdout)
-					if let res = transcribeAudio(filePath: p, movPath: records[i].localMovPath, duration: records[i].durationSeconds, lang: nil) {
+					if let res = transcribeWithEngine(engine: resolveDefaultEngine(), filePath: p, movPath: records[i].localMovPath, duration: records[i].durationSeconds, lang: resolveDefaultLanguage()) {
 						saveCachedTranscript(
 							recordId: records[i].id,
 							noteUUID: records[i].noteUUID,
@@ -1343,7 +1568,8 @@ func searchCalls(query: String, autoTranscribe: Bool) {
 							dateStr: formatDate(records[i].createdAt),
 							duration: records[i].durationSeconds ?? 0,
 							transcript: res.transcript,
-							segments: res.segments
+							segments: res.segments,
+							language: res.language
 						)
 						records[i].transcript = res.transcript
 						print("done.")
@@ -1796,7 +2022,7 @@ func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 			guard let audioPath = r.localAudioPath else { continue }
 			print("[\(r.id)] Transcribing \"\(r.title)\" (\(formatDuration(r.durationSeconds)))...", terminator: " ")
 			fflush(stdout)
-			if let res = transcribeAudio(filePath: audioPath, movPath: r.localMovPath, duration: r.durationSeconds, lang: nil) {
+			if let res = transcribeWithEngine(engine: resolveDefaultEngine(), filePath: audioPath, movPath: r.localMovPath, duration: r.durationSeconds, lang: resolveDefaultLanguage()) {
 				saveCachedTranscript(
 					recordId: r.id,
 					noteUUID: r.noteUUID,
@@ -1805,7 +2031,8 @@ func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 					dateStr: formatDate(r.createdAt),
 					duration: r.durationSeconds ?? 0,
 					transcript: res.transcript,
-					segments: res.segments
+					segments: res.segments,
+					language: res.language
 				)
 				transcribedCount += 1
 				print("done.")
@@ -1998,8 +2225,8 @@ func printUsage() {
 	  callvault search "<query>" [-t|--transcribe]
 	  callvault clip <id> [clip-options]
 	  callvault sync [--backup-dir <dir>] [--force] [--no-wake-notes]
-	  callvault config [backup-dir <dir>|source-dir <dir>|source <auto|notes|folder>|--unset]
-	  callvault transcribe <id|--all> [--lang <code>] [--force]
+	  callvault config [backup-dir <dir>|source-dir <dir>|source|engine|lang <val>|--unset]
+	  callvault transcribe <id|--all> [--lang <code>] [--engine apple|mlx-whisper] [--force]
 	  callvault export <id> [--out <dir|file>]
 	  callvault play <id>
 	  callvault open <id>
@@ -2011,7 +2238,7 @@ func printUsage() {
 	  clip          Cut lossless audio excerpts by timestamps or matching keyword to ~/Downloads
 	  sync          Daily sync: transcribe new calls, backup audio and database snapshot to backup-dir
 	  config        View or set persistent settings in ~/.config/callvault/config.env
-	  transcribe    Transcribe call recording audio locally via macOS Speech Neural Engine
+	  transcribe    Transcribe call recording audio locally (Apple Speech or mlx-whisper)
 	  export        Copy the master recording .m4a audio file to a folder or file path
 	  play          Play the recording audio directly in terminal via native macOS afplay
 	  open          Reveal and open the recording note in the macOS Notes application
@@ -2035,7 +2262,8 @@ func printUsage() {
 	Options:
 	  -t, --transcribe Auto-transcribe recording on-the-fly if not already cached
 	  --force          Force re-transcription or re-backup even if already cached
-	  --lang <code>    Language code for speech recognition (e.g. en-US, es; default: en-US)
+	  --lang <code>    Language code for speech recognition (e.g. ru, en-US; default: auto)
+	  --engine <name>  Transcription engine: apple (default) or mlx-whisper
 	  --backup-dir <d> Backup destination folder (overrides config.env / CALLVAULT_BACKUP_DIR)
 	  --no-wake-notes  Skip launching Apple Notes in the background before syncing
 	  --out <path>     Output folder or filepath for export (default: current directory)
@@ -2185,23 +2413,27 @@ public func callvaultMain() {
 
 	case "transcribe":
 		guard args.count >= 3 else {
-			fputs("Usage: callvault transcribe <id|--all> [--lang <code>] [--force]\n", stderr)
+			fputs("Usage: callvault transcribe <id|--all> [--lang <code>] [--engine apple|mlx-whisper] [--force]\n", stderr)
 			exit(1)
 		}
 		let target = args[2]
-		var lang: String? = nil
+		var lang: String? = resolveDefaultLanguage()
+		var engine = resolveDefaultEngine()
 		var force = false
 		var i = 3
 		while i < args.count {
 			if (args[i] == "--lang" || args[i] == "-l") && i + 1 < args.count {
 				lang = args[i + 1]
 				i += 1
+			} else if (args[i] == "--engine" || args[i] == "-e") && i + 1 < args.count {
+				engine = args[i + 1]
+				i += 1
 			} else if args[i] == "--force" {
 				force = true
 			}
 			i += 1
 		}
-		transcribeCall(target: target, lang: lang, force: force)
+		transcribeCall(target: target, lang: lang, engine: engine, force: force)
 
 	case "export":
 		guard args.count >= 3 else {
