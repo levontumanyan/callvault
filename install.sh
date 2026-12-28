@@ -143,7 +143,7 @@ EOF
 }
 
 echo "Building callvault (release)..."
-(cd "${REPO_DIR}" && swift build -c release)
+(cd "${REPO_DIR}" && swift build -c release --product callvault)
 
 mkdir -p "${PREFIX}"
 cp "${REPO_DIR}/.build/release/callvault" "${BIN_DEST}"
