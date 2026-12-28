@@ -577,6 +577,107 @@ func testNormalizeEngineName() {
 	check(normalizeEngineName("mlx_whisper") == nil, "unknown engine spelling must be rejected")
 }
 
+// MARK: - Backup media (.m4a + opt-in paired .MOV) copy
+
+func backupDirForTests() -> (backup: String, audioDir: String) {
+	let backup = (root as NSString).appendingPathComponent("backup")
+	let audioDir = (backup as NSString).appendingPathComponent("audio")
+	try? FileManager.default.createDirectory(atPath: audioDir, withIntermediateDirectories: true)
+	return (backup, audioDir)
+}
+
+func testBackupCopiesAudioOnlyByDefault() {
+	touch("x.m4a", contents: Data("audio-bytes".utf8))
+	touch("x.MOV", contents: Data("mov-bytes".utf8))
+	let records = fetchFolderRecords(dir: root, transcriptFor: noTranscript)
+	checkEqual(records.count, 1, "one paired record expected")
+	guard records.count == 1 else { return }
+	let (backup, audioDir) = backupDirForTests()
+	let result = backupRecordMedia(records: records, backupDir: backup, audioDir: audioDir)
+	checkEqual(result.copied, 1, "only audio must be copied by default")
+	let files = (try? FileManager.default.contentsOfDirectory(atPath: audioDir)) ?? []
+	check(files.contains { $0.hasSuffix(".m4a") }, "backup must contain the .m4a")
+	check(!files.contains { $0.hasSuffix(".MOV") }, "paired .MOV must be skipped by default")
+}
+
+func testBackupIncludesPairedMovWhenOptedIn() {
+	touch("x.m4a", contents: Data("audio-bytes".utf8))
+	touch("x.MOV", contents: Data("mov-bytes".utf8))
+	let records = fetchFolderRecords(dir: root, transcriptFor: noTranscript)
+	checkEqual(records.count, 1, "one paired record expected")
+	guard records.count == 1 else { return }
+	let (backup, audioDir) = backupDirForTests()
+	let result = backupRecordMedia(records: records, backupDir: backup, audioDir: audioDir, includeMov: true)
+	checkEqual(result.copied, 2, "audio and paired MOV must both be copied when opted in")
+	let files = (try? FileManager.default.contentsOfDirectory(atPath: audioDir)) ?? []
+	check(files.contains { $0.hasSuffix(".m4a") }, "backup must contain the .m4a")
+	check(files.contains { $0.hasSuffix(".MOV") }, "backup must contain the paired .MOV")
+	checkEqual(files.count, 2, "exactly two files must be backed up")
+}
+
+func testBackupIdempotentOnSecondRun() {
+	touch("x.m4a", contents: Data("audio-bytes".utf8))
+	touch("x.MOV", contents: Data("mov-bytes".utf8))
+	let records = fetchFolderRecords(dir: root, transcriptFor: noTranscript)
+	let (backup, audioDir) = backupDirForTests()
+	_ = backupRecordMedia(records: records, backupDir: backup, audioDir: audioDir, includeMov: true)
+	let second = backupRecordMedia(records: records, backupDir: backup, audioDir: audioDir, includeMov: true)
+	checkEqual(second.copied, 0, "re-running backup must copy nothing new")
+}
+
+func testBackupLoneMovGetsMovExtension() {
+	touch("only.MOV", contents: Data("mov-only-bytes".utf8))
+	let records = fetchFolderRecords(dir: root, transcriptFor: noTranscript)
+	checkEqual(records.count, 1, "one lone-MOV record expected")
+	guard records.count == 1 else { return }
+	let (backup, audioDir) = backupDirForTests()
+	let result = backupRecordMedia(records: records, backupDir: backup, audioDir: audioDir)
+	checkEqual(result.copied, 1, "lone MOV must copy exactly once (no self-pair copy)")
+	let files = (try? FileManager.default.contentsOfDirectory(atPath: audioDir)) ?? []
+	check(files.contains { $0.hasSuffix(".MOV") }, "lone MOV must keep the .MOV extension")
+	check(!files.contains { $0.hasSuffix(".m4a") }, "lone MOV must not be renamed to .m4a")
+}
+
+func testBackupSkipsWhenBackupDirIsSourceDir() {
+	touch("x.m4a", contents: Data("already-there".utf8))
+	touch("x.MOV", contents: Data("already-there-mov".utf8))
+	let records = fetchFolderRecords(dir: root, transcriptFor: noTranscript)
+	// backup-dir == the source dir: nothing may be copied back onto itself
+	let audioDir = (root as NSString).appendingPathComponent("audio")
+	try? FileManager.default.createDirectory(atPath: audioDir, withIntermediateDirectories: true)
+	let result = backupRecordMedia(records: records, backupDir: root, audioDir: audioDir, includeMov: true)
+	checkEqual(result.copied, 0, "sources already under the backup dir must not be copied")
+}
+
+func testBackupSkipsSymlinkedAndUnstandardizedBackupDir() {
+	let backup = (root as NSString).appendingPathComponent("backup")
+	let audioDir = (backup as NSString).appendingPathComponent("audio")
+	try? FileManager.default.createDirectory(atPath: audioDir, withIntermediateDirectories: true)
+	touch("backup/x.m4a", contents: Data("audio".utf8))
+	touch("backup/x.MOV", contents: Data("mov".utf8))
+	let records = fetchFolderRecords(dir: backup, transcriptFor: noTranscript)
+	let alias = (root as NSString).appendingPathComponent("backup-alias")
+	try? FileManager.default.createSymbolicLink(atPath: alias, withDestinationPath: backup)
+	let viaAlias = backupRecordMedia(records: records, backupDir: alias, audioDir: audioDir, includeMov: true)
+	checkEqual(viaAlias.copied, 0, "symlinked backup dir must skip sources")
+	let sub = (root as NSString).appendingPathComponent("sub")
+	try? FileManager.default.createDirectory(atPath: sub, withIntermediateDirectories: true)
+	let unstandardized = "\(root)/sub/../backup"
+	let viaDotDot = backupRecordMedia(records: records, backupDir: unstandardized, audioDir: audioDir, includeMov: true)
+	checkEqual(viaDotDot.copied, 0, "unstandardized backup dir must skip sources")
+}
+
+func testBackupMovConfigDefaultsFalse() {
+	check(!resolveBackupMov(env: [:], configPath: missingConfig()), "backup-mov must default to false")
+}
+
+func testBackupMovFromEnvAndConfigFile() {
+	check(resolveBackupMov(env: ["CALLVAULT_BACKUP_MOV": "true"], configPath: missingConfig()), "env backup-mov must resolve")
+	let cfg = (root as NSString).appendingPathComponent("config.env")
+	try! "CALLVAULT_BACKUP_MOV=true\n".write(toFile: cfg, atomically: true, encoding: .utf8)
+	check(resolveBackupMov(env: [:], configPath: cfg), "config file backup-mov must resolve")
+}
+
 // MARK: - Runner
 
 let cases: [(String, () -> Void)] = [
@@ -640,6 +741,14 @@ let cases: [(String, () -> Void)] = [
 	("language from env", testLanguageFromEnv),
 	("engine env precedes config file", testEngineEnvPrecedesConfigFile),
 	("normalize engine name", testNormalizeEngineName),
+	("backup copies audio only by default", testBackupCopiesAudioOnlyByDefault),
+	("backup includes paired mov when opted in", testBackupIncludesPairedMovWhenOptedIn),
+	("backup idempotent on second run", testBackupIdempotentOnSecondRun),
+	("backup lone mov gets mov extension", testBackupLoneMovGetsMovExtension),
+	("backup skips when backup dir is source dir", testBackupSkipsWhenBackupDirIsSourceDir),
+	("backup skips symlinked and unstandardized backup dir", testBackupSkipsSymlinkedAndUnstandardizedBackupDir),
+	("backup mov config defaults false", testBackupMovConfigDefaultsFalse),
+	("backup mov from env and config file", testBackupMovFromEnvAndConfigFile),
 ]
 
 var totalFailures = 0

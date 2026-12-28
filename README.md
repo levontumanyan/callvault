@@ -65,7 +65,7 @@ cp .build/release/callvault ~/.local/bin/callvault
 - **Dual-Track Speaker Diarization**: Uses the two-channel `.MOV` recording captured by iOS (Track 0 = local microphone, Track 1 = remote telephony) to label segments as `(You)` vs `(Remote)`.
 - **FTS5 Full-Text Search**: Porter-stemmed SQLite FTS5 search (`~/.local/share/callvault/transcripts.sqlite`) across all transcripts and timestamped segments.
 - **Lossless Audio Clipping**: Extract `.m4a` excerpts by timestamp (`--start` / `--end` / `--duration`) or around a spoken keyword (`--match "<word>" --pad <sec>`), using `ffmpeg` stream copy when installed or `AVAssetExportSession` passthrough.
-- **Nightly Sync & Backup (`launchd`)**: `sync` wakes Apple Notes silently for iCloud sync, transcribes new calls, and optionally copies `.m4a` archives + a consistent SQLite snapshot to any configured local or cloud drive folder.
+- **Nightly Sync & Backup (`launchd`)**: `sync` wakes Apple Notes silently for iCloud sync, transcribes new calls, and optionally copies `.m4a` archives + a consistent SQLite snapshot to any configured local or cloud drive folder; paired `.MOV` dual-track captures can be backed up opt-in (`config backup-mov true` or `sync --include-mov`).
 - **Zero Third-Party Dependencies**: Pure Swift using only Apple system frameworks (`Foundation`, `AppKit`, `SQLite3`, `Speech`, `AVFoundation`).
 
 # Usage Examples
@@ -117,6 +117,7 @@ callvault config lang ru
 # Transcribe new calls and back up audio + SQLite snapshot
 callvault sync
 callvault sync --backup-dir ~/Backups/callvault
+callvault sync --include-mov        # also back up paired .MOV captures (or: callvault config backup-mov true)
 ```
 
 ## Local Whisper Engine (`mlx-whisper`)
@@ -174,7 +175,7 @@ Grant permissions under **System Settings > Privacy & Security** to the **termin
 - **Source (read-only)**: `~/Library/Group Containers/group.com.apple.notes/NoteStore.sqlite`
 - **Local transcript cache & FTS5 index**: `~/.local/share/callvault/transcripts.sqlite` (override with `CALLVAULT_DATA_DIR`)
 - **Nightly sync log**: `~/.local/share/callvault/sync.log`
-- **Config file**: `~/.config/callvault/config.env` (keys: `backup-dir`, `source-dir`, `source`, `engine`, `lang` — set via `callvault config <key> <value>`)
+- **Config file**: `~/.config/callvault/config.env` (keys: `backup-dir`, `backup-mov`, `source-dir`, `source`, `engine`, `lang` — set via `callvault config <key> <value>`)
 - **Backup destination**: Configured via `callvault config backup-dir <dir>` (any local or cloud-synced folder), `CALLVAULT_BACKUP_DIR`, or `--backup-dir` (highest priority). If unset, `callvault sync` transcribes locally without backing up.
 
 ## Optional InfluxDB Telemetry

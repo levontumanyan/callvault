@@ -142,6 +142,29 @@ func resolveDefaultBackupDir() -> String? {
 	return nil
 }
 
+public func normalizeBoolValue(_ raw: String) -> Bool? {
+	switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+	case "true", "1", "yes", "on": return true
+	case "false", "0", "no", "off": return false
+	default: return nil
+	}
+}
+
+func resolveBackupMov() -> Bool {
+	resolveBackupMov(env: ProcessInfo.processInfo.environment, configPath: configEnvPath)
+}
+
+public func resolveBackupMov(env: [String: String], configPath: String) -> Bool {
+	if let raw = env["CALLVAULT_BACKUP_MOV"], !raw.isEmpty {
+		return normalizeBoolValue(raw) ?? false
+	}
+	let cfg = loadEnvFile(at: configPath)
+	if let raw = cfg["CALLVAULT_BACKUP_MOV"], !raw.isEmpty {
+		return normalizeBoolValue(raw) ?? false
+	}
+	return false
+}
+
 func resolveDefaultSourceDir() -> String? {
 	resolveDefaultSourceDir(env: ProcessInfo.processInfo.environment, configPath: configEnvPath)
 }
@@ -232,24 +255,27 @@ func handleConfig(args: [String]) {
 		} else {
 			print("lang:        (not set)")
 		}
+		print("backup-mov:  \(resolveBackupMov() ? "true" : "false")")
 		return
 	}
 
 	let key = args[2]
 	let envKeys = [
 		"backup-dir": "CALLVAULT_BACKUP_DIR",
+		"backup-mov": "CALLVAULT_BACKUP_MOV",
 		"source-dir": "CALLVAULT_SOURCE_DIR",
 		"source": "CALLVAULT_SOURCE",
 		"engine": "CALLVAULT_ENGINE",
 		"lang": "CALLVAULT_LANG"
 	]
 	guard let envKey = envKeys[key] else {
-		fputs("Unknown config key: '\(key)'. Supported keys: backup-dir, source-dir, source, engine, lang\n", stderr)
+		fputs("Unknown config key: '\(key)'. Supported keys: backup-dir, backup-mov, source-dir, source, engine, lang\n", stderr)
 		exit(1)
 	}
 	let resolver: () -> String? = {
 		switch key {
 		case "backup-dir": return resolveDefaultBackupDir()
+		case "backup-mov": return resolveBackupMov() ? "true" : "false"
 		case "source-dir": return resolveDefaultSourceDir()
 		case "source": return resolveSourceMode().rawValue
 		case "engine": return resolveDefaultEngine()
@@ -296,6 +322,12 @@ func handleConfig(args: [String]) {
 		storedValue = engine
 	case "lang":
 		storedValue = val.trimmingCharacters(in: .whitespacesAndNewlines)
+	case "backup-mov":
+		guard let enabled = normalizeBoolValue(val) else {
+			fputs("Error: invalid backup-mov value '\(val)'. Expected true or false.\n", stderr)
+			exit(1)
+		}
+		storedValue = enabled ? "true" : "false"
 	case "backup-dir", "source-dir":
 		storedValue = (val as NSString).expandingTildeInPath
 	default:
@@ -1995,7 +2027,76 @@ func terminateAppleNotesIfLaunched(_ didLaunch: Bool) {
 	}
 }
 
-func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
+func canonicalPath(_ path: String) -> String {
+	URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+}
+
+func isPathInsideDirectory(_ path: String, directory: String) -> Bool {
+	let dirPath = canonicalPath(directory)
+	let prefix = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
+	return canonicalPath(path).hasPrefix(prefix)
+}
+
+// Copy each recording's audio (and, when opted in, its paired .MOV) into the
+// backup folder. Idempotent: existing destinations are left alone, and sources
+// that already live under the backup dir (e.g. backup-dir == source-dir) are
+// never copied.
+public func backupRecordMedia(records: [CallRecord], backupDir: String, audioDir: String, includeMov: Bool = false) -> (copied: Int, audioBytes: Int64) {
+	let df = DateFormatter()
+	df.dateFormat = "yyyy-MM-dd_HHmm"
+	let recordsPerNote = Dictionary(grouping: records, by: { $0.noteId }).mapValues { $0.count }
+	var copied = 0
+	var audioBytes: Int64 = 0
+
+	for r in records {
+		guard let src = r.localAudioPath, FileManager.default.fileExists(atPath: src) else { continue }
+		if isPathInsideDirectory(src, directory: backupDir) { continue }
+		if let attrs = try? FileManager.default.attributesOfItem(atPath: src),
+		   let sz = attrs[.size] as? Int64 {
+			audioBytes += sz
+		}
+		let dateStr = df.string(from: r.createdAt)
+		let safeTitle = r.title.replacingOccurrences(of: " ", with: "_").components(separatedBy: CharacterSet.alphanumerics.inverted.subtracting(CharacterSet(charactersIn: "_-"))).joined()
+		let isMulti = (recordsPerNote[r.noteId] ?? 1) > 1
+		let legacyFilename = "\(dateStr)_\(safeTitle)_\(r.noteId).m4a"
+		let legacyPath = (audioDir as NSString).appendingPathComponent(legacyFilename)
+		// Keep the source's real extension (a lone .MOV record must not be
+		// renamed to .m4a in the backup); for Notes .m4a files this is
+		// identical to the legacy naming.
+		let srcExt = (src as NSString).pathExtension
+		let destFilename = isMulti ? "\(dateStr)_\(safeTitle)_\(r.noteId)_\(r.id).\(srcExt)" : "\(dateStr)_\(safeTitle)_\(r.noteId).\(srcExt)"
+		let destPath = (audioDir as NSString).appendingPathComponent(destFilename)
+
+		func copyOnce(_ from: String, _ to: String) {
+			guard !FileManager.default.fileExists(atPath: to) else { return }
+			do {
+				try FileManager.default.copyItem(atPath: from, toPath: to)
+				copied += 1
+			} catch {
+				fputs("Error copying \(from) to \(to): \(error.localizedDescription)\n", stderr)
+			}
+		}
+
+		if !FileManager.default.fileExists(atPath: destPath) && (isMulti || !FileManager.default.fileExists(atPath: legacyPath)) {
+			copyOnce(src, destPath)
+		}
+
+		// The paired .MOV is opt-in: iOS exposes no export for it, but copying
+		// every raw capture doubles backup size by default.
+		if includeMov, let mov = r.localMovPath,
+		   canonicalPath(mov) != canonicalPath(src),
+		   !isPathInsideDirectory(mov, directory: backupDir),
+		   FileManager.default.fileExists(atPath: mov) {
+			let movExt = (mov as NSString).pathExtension
+			let movBase = (destFilename as NSString).deletingPathExtension
+			let movDest = (audioDir as NSString).appendingPathComponent(movBase + "." + (movExt.isEmpty ? "MOV" : movExt))
+			copyOnce(mov, movDest)
+		}
+	}
+	return (copied, audioBytes)
+}
+
+func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool, includeMov: Bool) {
 	let startClock = Date()
 	let logDF = DateFormatter()
 	logDF.dateFormat = "yyyy-MM-dd HH:mm:ss"
@@ -2059,35 +2160,9 @@ func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 	let audioDir = (targetBackupBase as NSString).appendingPathComponent("audio")
 	try? FileManager.default.createDirectory(atPath: audioDir, withIntermediateDirectories: true, attributes: nil)
 
-	var backedUpCount = 0
-	var totalAudioBytes: Int64 = 0
-	let df = DateFormatter()
-	df.dateFormat = "yyyy-MM-dd_HHmm"
-
-	let recordsPerNote = Dictionary(grouping: records, by: { $0.noteId }).mapValues { $0.count }
-	for r in records {
-		guard let src = r.localAudioPath, FileManager.default.fileExists(atPath: src) else { continue }
-		if let attrs = try? FileManager.default.attributesOfItem(atPath: src),
-		   let sz = attrs[.size] as? Int64 {
-			totalAudioBytes += sz
-		}
-		let dateStr = df.string(from: r.createdAt)
-		let safeTitle = r.title.replacingOccurrences(of: " ", with: "_").components(separatedBy: CharacterSet.alphanumerics.inverted.subtracting(CharacterSet(charactersIn: "_-"))).joined()
-		let isMulti = (recordsPerNote[r.noteId] ?? 1) > 1
-		let legacyFilename = "\(dateStr)_\(safeTitle)_\(r.noteId).m4a"
-		let legacyPath = (audioDir as NSString).appendingPathComponent(legacyFilename)
-		let destFilename = isMulti ? "\(dateStr)_\(safeTitle)_\(r.noteId)_\(r.id).m4a" : legacyFilename
-		let destPath = (audioDir as NSString).appendingPathComponent(destFilename)
-
-		if !FileManager.default.fileExists(atPath: destPath) && (isMulti || !FileManager.default.fileExists(atPath: legacyPath)) {
-			do {
-				try FileManager.default.copyItem(atPath: src, toPath: destPath)
-				backedUpCount += 1
-			} catch {
-				fputs("Error copying \(src) to \(destPath): \(error.localizedDescription)\n", stderr)
-			}
-		}
-	}
+	let backupResult = backupRecordMedia(records: records, backupDir: targetBackupBase, audioDir: audioDir, includeMov: includeMov)
+	let backedUpCount = backupResult.copied
+	let totalAudioBytes = backupResult.audioBytes
 
 	let destDBPath = (targetBackupBase as NSString).appendingPathComponent("transcripts.sqlite")
 	var snapshotSuccess = false
@@ -2112,7 +2187,11 @@ func syncCalls(backupDir: String?, force: Bool, wakeNotes: Bool) {
 	print("")
 	print("Summary:")
 	print("  - Transcribed:       \(transcribedCount) new call(s)")
-	print("  - Audio backed up:   \(backedUpCount) new audio file(s) -> \(audioDir)")
+	if includeMov {
+		print("  - Media backed up:   \(backedUpCount) new file(s) (.m4a + .MOV) -> \(audioDir)")
+	} else {
+		print("  - Audio backed up:   \(backedUpCount) new audio file(s) -> \(audioDir)")
+	}
 	print("  - Database snapshot: \(snapshotSuccess ? "Updated -> \(destDBPath)" : "Failed")")
 	if hasInfluxConfig {
 		print("  - Telemetry:         \(telemetrySent ? "Sent to InfluxDB" : "Failed (unreachable)")")
@@ -2224,8 +2303,8 @@ func printUsage() {
 	  callvault read <id|title> [-t|--transcribe] [--json]
 	  callvault search "<query>" [-t|--transcribe]
 	  callvault clip <id> [clip-options]
-	  callvault sync [--backup-dir <dir>] [--force] [--no-wake-notes]
-	  callvault config [backup-dir <dir>|source-dir <dir>|source|engine|lang <val>|--unset]
+	  callvault sync [--backup-dir <dir>] [--force] [--no-wake-notes] [--include-mov]
+	  callvault config [backup-dir <dir>|backup-mov <true|false>|source-dir <dir>|source|engine|lang <val>|--unset]
 	  callvault transcribe <id|--all> [--lang <code>] [--engine apple|mlx-whisper] [--force]
 	  callvault export <id> [--out <dir|file>]
 	  callvault play <id>
@@ -2266,6 +2345,7 @@ func printUsage() {
 	  --engine <name>  Transcription engine: apple (default) or mlx-whisper
 	  --backup-dir <d> Backup destination folder (overrides config.env / CALLVAULT_BACKUP_DIR)
 	  --no-wake-notes  Skip launching Apple Notes in the background before syncing
+	  --include-mov    Also back up paired .MOV dual-track captures in sync
 	  --out <path>     Output folder or filepath for export (default: current directory)
 	  --version, -v    Show version information
 	  --help, -h       Show this help message
@@ -2394,6 +2474,7 @@ public func callvaultMain() {
 		var backupDir: String? = nil
 		var force = false
 		var wakeNotes = true
+		var includeMovFlag = false
 		var i = 2
 		while i < args.count {
 			if (args[i] == "--backup-dir" || args[i] == "-b") && i + 1 < args.count {
@@ -2403,10 +2484,12 @@ public func callvaultMain() {
 				force = true
 			} else if args[i] == "--no-wake-notes" {
 				wakeNotes = false
+			} else if args[i] == "--include-mov" {
+				includeMovFlag = true
 			}
 			i += 1
 		}
-		syncCalls(backupDir: backupDir, force: force, wakeNotes: wakeNotes)
+		syncCalls(backupDir: backupDir, force: force, wakeNotes: wakeNotes, includeMov: includeMovFlag || resolveBackupMov())
 
 	case "config":
 		handleConfig(args: args)
